@@ -1,0 +1,11 @@
+# ruff 設定：CI 只擋「程式一跑就會炸」的問題，不管風格。
+#   E9   語法錯誤
+#   F63  比較寫錯（例如 `is` 拿來比字串）
+#   F7   語法層級的錯誤（break 在迴圈外等）
+#   F82  未定義名稱（打錯變數名 → 執行到那行才 NameError）
+# 想看更多建議（未使用的 import 等）：ruff check --select F .
+target-version = "py311"
+extend-exclude = [".local", ".cache", "tools/_scratch_test_tmp"]
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]

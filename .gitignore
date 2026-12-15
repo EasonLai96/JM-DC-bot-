@@ -53,3 +53,6 @@ __pycache__/
 # 而且會隨使用者查詢不斷改寫 —— 跟 comic_cache.json 一樣不該進 repo。
 cogs/translate_cache.json
 cogs/translate_cache.tmp
+# 測試／lint 快取
+.pytest_cache/
+.ruff_cache/

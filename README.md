@@ -142,11 +142,29 @@ tools/               開發與驗證工具
 |---|---|
 | `precheck.py` | 啟動前檢查關鍵 import（**改完程式碼、重啟前先跑**） |
 | `test_translate.py` | 翻譯引擎測試（103 項；`--offline` 跳過連網，剩 77 項） |
-| `test_autorestart.py` | 重啟保護邏輯測試（22 項） |
+| `test_autorestart.py` | 重啟保護邏輯測試（24 項） |
+| `ci_guard.py` | 檢查 repo 裡有沒有憑證、玩家資料、日誌（CI 也會跑） |
 | `test_jm_search.py` | 禁漫標題搜尋測試 |
 | `probe_translate.py` | 探測機翻端點（**換主機時先跑這個**） |
 | `audit_corrections.py` | 稽核機翻修正表覆蓋率 |
 | `preview_translation.py` | 用真實資料預覽翻譯效果 |
+
+---
+
+## 測試與 CI
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest                       # tests/：PDF 轉檔、連結隱私、下載中止、全部 cog 載入
+python tools/test_autorestart.py       # 重啟保護
+python tools/test_translate.py --offline
+ruff check .                           # 只擋語法錯誤與未定義名稱
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）在每次 push 到 main、每個 PR，
+以及**每天 02:00（台灣）**自動跑上面全部，外加 `tools/ci_guard.py` 安全檢查。
+每天那一次是因為伺服器 04:00 重啟時會 `pip install -U` 抓最新版套件：
+套件改版把 bot 弄壞時，重啟前就會先收到失敗通知。
 
 ---
 
