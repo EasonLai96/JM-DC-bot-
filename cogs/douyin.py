@@ -58,6 +58,10 @@ PLAY_RATIOS = ("720p", "540p", "360p")   # 由高到低試，挑第一個塞得�
 MAX_LINKS_PER_MESSAGE = 3
 CHANNEL_COOLDOWN = 5.0
 DOWNLOAD_HARD_CAP = 50 * 1024 * 1024     # 無論伺服器上限多大，最多下載 50MB
+# 🆕 2026-12-16：全域同時下載上限。影片整支下載到記憶體（最多 50MB），原本只有「同頻道 5 秒」
+#    的節流，170 個伺服器同時貼連結就會一起下載；JM 主機只有 1GB，10/15 才出過 OOM。
+DOWNLOAD_CONCURRENCY = 2                 # 同時最多下載幾支
+DOWNLOAD_QUEUE_LIMIT = 4                 # 再多幾支可以排隊；更多就只送封面卡片
 DESC_LIMIT = 300
 
 # 訊息中的抖音連結（只吃 ASCII 網址本體，遇到中文／全形標點就停）
@@ -134,6 +138,12 @@ class DouyinClient:
         self.session: Optional[aiohttp.ClientSession] = None
         self._ttwid_at = 0.0
         self._ttwid_lock = asyncio.Lock()
+        self._dl_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+        self._dl_pending = 0          # 正在下載 + 排隊中的數量
+
+    def download_busy(self) -> bool:
+        """下載排隊已滿（這支就不要下載了，只送封面）。"""
+        return self._dl_pending >= DOWNLOAD_CONCURRENCY + DOWNLOAD_QUEUE_LIMIT
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -223,7 +233,18 @@ class DouyinClient:
         raise DouyinError("解析失敗")
 
     async def download_video(self, uri: str, referer: str, limit: int):
-        """依畫質由高到低，下載第一個不超過 limit 的版本；都太大回 None。"""
+        """依畫質由高到低，下載第一個不超過 limit 的版本；都太大回 None。
+
+        全部的下載共用一個號誌，同時最多 DOWNLOAD_CONCURRENCY 支。
+        """
+        self._dl_pending += 1
+        try:
+            async with self._dl_sem:
+                return await self._download_video(uri, referer, limit)
+        finally:
+            self._dl_pending -= 1
+
+    async def _download_video(self, uri: str, referer: str, limit: int):
         s = await self._get_session()
         limit = min(limit, DOWNLOAD_HARD_CAP)
         for ratio in PLAY_RATIOS:
@@ -381,7 +402,9 @@ class DouyinCog(commands.Cog):
                 file = None
                 video_note = ""
                 uri = ((item.get("video") or {}).get("play_addr") or {}).get("uri")
-                if uri and not item.get("images"):
+                if uri and not item.get("images") and self.client.download_busy():
+                    video_note = "下載排隊已滿，僅顯示封面"
+                elif uri and not item.get("images"):
                     got = await self.client.download_video(
                         uri, f"https://www.iesdouyin.com/share/video/{vid}/", limit)
                     if got:

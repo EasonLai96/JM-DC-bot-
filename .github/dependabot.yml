@@ -1,0 +1,21 @@
+# 每週檢查一次有沒有新版套件，有的話自動開 PR；CI 會先跑完測試，你再決定要不要合併。
+# 合併之後記得把 requirements.txt 上傳到伺服器（伺服器沒有 git，不會自己拉）。
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Taipei
+    open-pull-requests-limit: 5
+    groups:
+      python-packages:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: jmcomic       # 不鎖版本，伺服器重啟時自動升級
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly

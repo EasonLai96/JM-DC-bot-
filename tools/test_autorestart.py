@@ -159,6 +159,7 @@ def make_cog(autorestart):
     cog._last_defer_notify = 0.0
     cog._notify_channel_id = 123456789   # 模擬「之前重啟成功回報過的頻道」
     cog._closing = False                 # 2026-12-15：_do_restart 開始關連線後才會變 True
+    cog._warned_no_channel = False       # 2026-12-16：「沒有可通知的頻道」只記一次
     return cog
 
 
@@ -396,6 +397,32 @@ async def test_unload_during_close(autorestart) -> None:
     check("重啟中卸載不會取消自己（bot.close 能跑完）", result == "finished", result)
 
 
+async def test_no_channel_logged_once(autorestart) -> None:
+    section("7. 沒有可通知的頻道時只記一次 log")
+    import logging
+
+    seen = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    handler = _Capture()
+    autorestart.log.addHandler(handler)
+    old_flag = autorestart.RESTART_FLAG_PATH
+    autorestart.RESTART_FLAG_PATH = os.path.join(tempfile.gettempdir(), "jm_no_such_restart_flag.json")
+    try:
+        cog = make_cog(autorestart)
+        cog._notify_channel_id = None
+        for _ in range(4):           # 等待期間會反覆嘗試通知
+            await cog._notify_restart_channel("還在等下載", force=True)
+        hits = [m for m in seen if "沒有可通知的頻道" in m]
+        check("4 次通知只記 1 行", len(hits) == 1, f"實際 {len(hits)} 行")
+    finally:
+        autorestart.RESTART_FLAG_PATH = old_flag
+        autorestart.log.removeHandler(handler)
+
+
 async def main() -> int:
     print("=" * 74)
     print("🧪 Autorestart「等下載完成再重啟」測試")
@@ -417,6 +444,7 @@ async def main() -> int:
     await test_guarded_unlocks(autorestart)
     await test_deferring_flag(autorestart)
     await test_unload_during_close(autorestart)
+    await test_no_channel_logged_once(autorestart)
 
     print()
     print("=" * 74)

@@ -290,6 +290,9 @@ class AutoRestartCog(commands.Cog):
         self._notify_channel_id: Optional[int] = None
         # 🆕 2026-12-15：_do_restart 已經開始關閉連線（之後只會結束程序，不會回頭）
         self._closing = False
+        # 🆕 2026-12-16：「沒有可通知的頻道」只記一次。延後重啟每 15 分鐘會試著通知一次，
+        #    沒有頻道時原本每次都記一行，等兩小時就洗 8 行一模一樣的 log。
+        self._warned_no_channel = False
 
     # ── 生命週期 ────────────────────────────────────────────────
     async def cog_load(self):
@@ -599,8 +602,11 @@ class AutoRestartCog(commands.Cog):
                     channel_id = None
 
             if not channel_id:
-                log.info("[自動重啟] 沒有可通知的頻道（尚無重啟紀錄），略過頻道通知")
+                if not getattr(self, "_warned_no_channel", False):
+                    log.info("[自動重啟] 沒有可通知的頻道（尚無重啟紀錄），略過頻道通知（之後不再重複記錄）")
+                    self._warned_no_channel = True
                 return
+            self._warned_no_channel = False
             channel = self.bot.get_channel(channel_id)
             if channel is None:
                 channel = await self.bot.fetch_channel(channel_id)

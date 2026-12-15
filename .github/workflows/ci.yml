@@ -6,9 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # 伺服器每天 04:00（台灣）重啟時會 `pip install -U` 抓最新版套件（版本沒有鎖）。
-    # 每天 02:00（台灣）先用「最新版套件」跑一次完整測試：
-    # 套件改版把 bot 弄壞時，能在重啟前先收到 GitHub 的失敗通知。
+    # 伺服器每天 04:00（台灣）重啟時會 `pip install -U -r requirements.txt`。
+    # 其他套件都鎖了版本，只有 jmcomic 會自動升級（見 requirements.txt 的說明），
+    # 所以每天 02:00（台灣）先用最新版 jmcomic 跑一次完整測試，壞了能在重啟前收到通知。
     - cron: "0 18 * * *"
 
 permissions:

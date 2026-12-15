@@ -611,6 +611,27 @@ class SettingsView(discord.ui.View):
             self.add_item(LangButton(guild_id, all_settings))
 
 
+# 🆕 2026-12-16：回覆修復訊息前先看權限，缺了就安靜略過。
+#    原本是先壓掉預覽、回覆被 403 拒絕再還原，每次都記一行警告（伺服器日誌 9/24–12/15 共 14 次
+#    Missing Permissions）。少了「嵌入連結」時更糟：回覆送得出去，但永遠生不出預覽，
+#    30 秒後又被自己撤回。
+_NO_PERM_LOG_INTERVAL = 6 * 3600   # 同一個頻道缺權限，幾秒內只記一次
+
+
+def missing_reply_perms(channel, me) -> list:
+    """回傳在這個頻道貼修復連結還缺哪些權限（空清單代表都有）。"""
+    perms = channel.permissions_for(me)
+    in_thread = isinstance(channel, discord.Thread)
+    missing = []
+    if not (perms.send_messages_in_threads if in_thread else perms.send_messages):
+        missing.append("在討論串傳送訊息" if in_thread else "傳送訊息")
+    if not perms.read_message_history:
+        missing.append("讀取訊息歷史")     # 回覆（reply）一定要有
+    if not perms.embed_links:
+        missing.append("嵌入連結")         # 沒有的話修復連結生不出預覽
+    return missing
+
+
 class FixLinkCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -619,6 +640,28 @@ class FixLinkCog(commands.Cog):
         self._last_channel_handled: dict = {}
         self._verify_tasks: set = set()
         self._channel_cooldown = 5.0     # 同一頻道幾秒內只處理一次
+        self._no_perm_logged: dict = {}  # 頻道 id → 上次記錄「缺權限」的時間
+
+    def _can_fix_here(self, message: discord.Message) -> bool:
+        """伺服器頻道缺權限時回傳 False，並且每個頻道 6 小時內只記一次 log。"""
+        guild = message.guild
+        if guild is None or guild.me is None:
+            return True
+        try:
+            missing = missing_reply_perms(message.channel, guild.me)
+        except Exception:  # noqa: BLE001 - 權限算不出來就照舊嘗試，失敗會在 reply 那邊被接住
+            return True
+        if not missing:
+            return True
+        now = time.monotonic()
+        cid = message.channel.id
+        if now - self._no_perm_logged.get(cid, -_NO_PERM_LOG_INTERVAL) >= _NO_PERM_LOG_INTERVAL:
+            self._no_perm_logged[cid] = now
+            log.info(
+                f"🔗 [修復連結] #{getattr(message.channel, 'name', '?')}（{guild.name}）缺少權限："
+                f"{'、'.join(missing)}，略過修復（6 小時內不再記錄）"
+            )
+        return False
 
     def _allow_channel(self, channel_id: int) -> bool:
         """同一頻道在 _channel_cooldown 秒內只處理一次。
@@ -664,6 +707,10 @@ class FixLinkCog(commands.Cog):
 
         fixes = await find_and_fix_links(message.content, enabled, translation, lang)
         if not fixes:
+            return
+
+        # 🆕 缺權限就不動（見 missing_reply_perms 的說明）
+        if not self._can_fix_here(message):
             return
 
         # 🆕 節流（見 _allow_channel 的說明）
