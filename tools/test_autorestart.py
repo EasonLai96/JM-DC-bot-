@@ -158,6 +158,7 @@ def make_cog(autorestart):
     cog._pending_restart_task = None
     cog._last_defer_notify = 0.0
     cog._notify_channel_id = 123456789   # 模擬「之前重啟成功回報過的頻道」
+    cog._closing = False                 # 2026-12-15：_do_restart 開始關連線後才會變 True
     return cog
 
 
@@ -302,7 +303,9 @@ async def test_guarded_unlocks(autorestart) -> None:
 
     original = autorestart.AutoRestartCog._deferred_restart
 
-    async def boom(self, reason, pending, probe_error):
+    # 🛠️ 2026-12-15：_deferred_restart 後來多了 label 參數，假函式要跟著收，
+    # 否則會先因為參數數量不對丟 TypeError，測到的就不是「內部錯誤」這條路徑。
+    async def boom(self, reason, pending, probe_error, label="定時重啟"):
         raise RuntimeError("模擬內部錯誤")
 
     autorestart.AutoRestartCog._deferred_restart = boom
@@ -313,7 +316,7 @@ async def test_guarded_unlocks(autorestart) -> None:
         check("發生例外後重啟鎖被解除", cog._restarting is False, str(cog._restarting))
 
         # 4-2 被取消（使用者手動 /restart 不想再等）
-        async def hang(self, reason, pending, probe_error):
+        async def hang(self, reason, pending, probe_error, label="定時重啟"):
             await asyncio.sleep(60)
 
         autorestart.AutoRestartCog._deferred_restart = hang
@@ -336,7 +339,7 @@ async def test_deferring_flag(autorestart) -> None:
     original = autorestart.AutoRestartCog._deferred_restart
     seen: List[bool] = []
 
-    async def spy(self, reason, pending, probe_error):
+    async def spy(self, reason, pending, probe_error, label="定時重啟"):
         seen.append(self._deferring)   # 等待期間應為 True
 
     autorestart.AutoRestartCog._deferred_restart = spy
@@ -347,7 +350,7 @@ async def test_deferring_flag(autorestart) -> None:
         check("結束後 _deferring 被清除", cog._deferring is False, str(cog._deferring))
 
         # 例外路徑也必須清除旗標，否則之後真正的重啟期間會失去指令攔截保護
-        async def boom(self, reason, pending, probe_error):
+        async def boom(self, reason, pending, probe_error, label="定時重啟"):
             raise RuntimeError("模擬錯誤")
 
         autorestart.AutoRestartCog._deferred_restart = boom
@@ -356,6 +359,41 @@ async def test_deferring_flag(autorestart) -> None:
         check("例外後 _deferring 也被清除", cog2._deferring is False, str(cog2._deferring))
     finally:
         autorestart.AutoRestartCog._deferred_restart = original
+
+
+async def test_unload_during_close(autorestart) -> None:
+    section("6. 關閉連線時 cog_unload 不可取消「正在執行重啟」的任務")
+
+    # 6-1 一般卸載（不是重啟中）：等待中的延後任務要被收掉
+    cog = make_cog(autorestart)
+    cog._remove_tree_hooks = lambda: None          # 假 bot 沒有指令樹
+    waiting = asyncio.create_task(asyncio.sleep(60))
+    cog._pending_restart_task = waiting
+    cog.cog_unload()
+    try:
+        await waiting
+    except asyncio.CancelledError:
+        pass
+    check("一般卸載會取消延後任務", waiting.cancelled(), str(waiting))
+
+    # 6-2 延後重啟路徑：_do_restart 就跑在 _pending_restart_task 裡，
+    #     bot.close() 卸載 cog 時若取消它，等於自己取消自己（10/28、11/23 的「重啟流程被中斷」）
+    cog2 = make_cog(autorestart)
+    cog2._remove_tree_hooks = lambda: None
+
+    async def restarting_body():
+        cog2._closing = True        # _do_restart 開始關連線
+        cog2.cog_unload()           # 模擬 bot.close() 在這個任務裡卸載本 cog
+        await asyncio.sleep(0.01)   # 若被取消，這裡就會丟 CancelledError
+        return "finished"
+
+    running = asyncio.create_task(restarting_body())
+    cog2._pending_restart_task = running
+    try:
+        result = await running
+    except asyncio.CancelledError:
+        result = "cancelled"
+    check("重啟中卸載不會取消自己（bot.close 能跑完）", result == "finished", result)
 
 
 async def main() -> int:
@@ -378,6 +416,7 @@ async def main() -> int:
     await test_deferred_restart(autorestart)
     await test_guarded_unlocks(autorestart)
     await test_deferring_flag(autorestart)
+    await test_unload_during_close(autorestart)
 
     print()
     print("=" * 74)

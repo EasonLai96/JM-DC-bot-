@@ -79,10 +79,22 @@ class DouyinError(Exception):
     """可預期的解析失敗（已刪除、私人、改版、被擋），呼叫端安靜略過。"""
 
 
+# 🛠️ 2026-12-15 修「暴雷被破解」：包在 ||…|| 裡的抖音連結，舊版會把影片不帶暴雷直接
+# 上傳到頻道。比照 fixlink：暴雷、程式碼 `…`、<網址>（不要預覽）裡的連結一律不處理。
+_PROTECTED_SPAN_RE = re.compile(r"\|\|.+?\|\||```.*?```|`[^`\n]+`", re.S)
+
+
 def find_douyin_links(content: str) -> list:
     seen, out = set(), []
-    for raw in _URL_RE.findall(content or ""):
-        url = raw.rstrip(_TRAILING)
+    content = content or ""
+    protected = [m.span() for m in _PROTECTED_SPAN_RE.finditer(content)]
+    for m in _URL_RE.finditer(content):
+        start = m.start()
+        if any(p_start <= start < p_end for p_start, p_end in protected):
+            continue
+        if start > 0 and content[start - 1] == "<":
+            continue
+        url = m.group(0).rstrip(_TRAILING)
         if url not in seen:
             seen.add(url)
             out.append(url)

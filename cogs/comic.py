@@ -228,8 +228,11 @@ class ComicCog(commands.Cog):
             # ⚠️ `title` 本身保持原文，收藏庫與 log 用的都是它。
             title_display = await _tr_title(title, limit=240)
             embed = discord.Embed(title=title_display, url=f"https://18comic.vip/album/{album_id}", color=discord.Color.orange())
-            embed.add_field(name="✍️ 作者", value=author, inline=True)
-            embed.add_field(name="🏷️ 標籤", value=f"```{tags_str}```", inline=False)
+            # 🛠️ 2026-12-15：embed 欄位值上限 1024 字，標籤超多的本子舊版整個 400 失敗
+            # （錯誤再被當成「查詢失敗」回給使用者）。作者欄同理。
+            tags_shown = tags_str if len(tags_str) <= 1000 else tags_str[:997] + "…"
+            embed.add_field(name="✍️ 作者", value=str(author)[:1024], inline=True)
+            embed.add_field(name="🏷️ 標籤", value=f"```{tags_shown}```", inline=False)
             # 🆕 預覽結果底下附一顆「⭐ 收藏這本」按鈕：書名現成的，順手按一下就能收進
             # 共用收藏庫（JM 前綴），不用再自己抄 ID 去打 /favorite。
             # FavoriteButtonView.create() 保證不拋例外，收藏功能的任何問題都不會讓查詢失敗。
@@ -248,7 +251,9 @@ class ComicCog(commands.Cog):
             # 原因可能為：id有誤 / 該漫畫只對登入用戶可見」）本身就是設計給使用者看的
             # 友善提示，不是原始 Python traceback 或內部路徑，所以直接顯示對使用者有幫助。
             BotMonitor.log_preview_fail(album_id, e)
-            await interaction.followup.send(f"❌ 查詢失敗: {e}")
+            # 🛠️ 2026-12-15：訊息上限 2000 字。10/07 有一次錯誤內容太長 → 這行本身又被 400 拒絕，
+            # 使用者什麼都沒收到（跟 /jm 外層錯誤處理同樣的修法：截到 1500 字）。
+            await interaction.followup.send(f"❌ 查詢失敗: {str(e)[:1500]}")
             BotMonitor.log_bot_output(interaction, f"查詢失敗訊息 -> {e}")
 
     # ==========================================
@@ -419,6 +424,9 @@ class ComicCog(commands.Cog):
         # 初始化需要跨作用域使用的變數
         output_pdf_paths = []  # 改為清單，支援多冊
         target_folder = None
+        # 🛠️ 2026-12-15：下載執行緒一建好暫存資料夾就記在這裡。舊版只有「成功 return」
+        # 才拿得到路徑，解析或下載中途丟例外時，暫存資料夾（含已下載的圖）會留到下次重啟。
+        work_holder = {"folder": None}
 
         try:
             if dl_manager.semaphore.locked():
@@ -454,7 +462,8 @@ class ComicCog(commands.Cog):
                 pdf_queue = Queue()
 
                 # 💡 子執行緒：只做「下載、壓縮、打包 ZIP」
-                def safe_download_process():
+                # （真正的入口是下面的 safe_download_process，它保證一定會放結束哨兵）
+                def _download_and_build():
                     gc.collect()
                     client = option.new_jm_client()
                     
@@ -492,7 +501,8 @@ class ComicCog(commands.Cog):
                     # 改用 tempfile.mkdtemp() 建立專屬暫存目錄（nhentai.py 已是正確示範），
                     # 路徑由系統管理，從根本上不可能指到程式目錄。
                     local_target_folder = tempfile.mkdtemp(prefix=f"jm_{album_id}_")
-                    
+                    work_holder["folder"] = local_target_folder
+
                     def _images_of(photo_detail):
                         img_list = getattr(photo_detail, 'image_list', []) or list(getattr(photo_detail, 'image_dict', {}).values())
                         return img_list or list(photo_detail)
@@ -662,6 +672,20 @@ class ComicCog(commands.Cog):
                         pdf_queue.put(None)
 
                     return local_target_folder
+
+                def safe_download_process():
+                    """🛠️ 2026-12-15 修 H1「/jm 解析失敗就永久卡死」：
+                    上面那個 finally 只包住「下載＋做 PDF」迴圈。在它之前的 get_album_detail、
+                    get_photo_detail、「未能解析到任何圖片」一旦丟例外，就不會放哨兵 →
+                    主協程永遠卡在 pdf_queue.get()，使用者停在「正在解析」、下載通道不釋放，
+                    每日 04:00 重啟也會把它當成下載中、空等 7200 秒（10/28、11/23 各發生一次）。
+                    這裡在任何例外時都補放一個哨兵；若內層已放過，多一個 None 也無害
+                    （主迴圈收到第一個 None 就結束）。"""
+                    try:
+                        return _download_and_build()
+                    except BaseException:
+                        pdf_queue.put(None)
+                        raise
 
                 # 前台 Discord 進度條刷新協程
                 async def report_progress_task():
@@ -857,6 +881,7 @@ class ComicCog(commands.Cog):
                 if pdf_path and os.path.exists(pdf_path): os.remove(pdf_path)
             # 🛠️ target_folder 現在一定是 tempfile.mkdtemp() 建的，但這裡仍多加一道
             # 保險：萬一它真的指到程式目錄，寧可不刪也不要刪錯。
+            target_folder = target_folder or work_holder["folder"]
             if target_folder and os.path.exists(target_folder):
                 if os.path.abspath(target_folder) != os.path.abspath(current_dir):
                     shutil.rmtree(target_folder, ignore_errors=True)

@@ -242,8 +242,31 @@ _TRAILING_JUNK = "。，、；：！？）」』】》〉….,;:!?)]}>'\""
 # 會把「，超好笑」整串一起吃進網址（中文句子不會在標點後加空格！）→ 改寫成死連結
 # → 30 秒後偵測不到 embed → bot 自己把訊息撤回，使用者兩邊都看不到東西。
 # 這些社群平台的網址本體只會用到 ASCII，所以直接排除 CJK 區段最乾淨。
-_URL_CHARS = r'^\s<>"\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3400-\u4dbf'
+_URL_CHARS = r'^\s<>"|`\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3400-\u4dbf'
 _URL_RE = re.compile(r'https?://[^' + _URL_CHARS + r']+')
+
+# \ud83d\udee0\ufe0f 2026-12-15 \u4fee\u300c\u66b4\u96f7\u88ab\u7834\u89e3\u300d\uff1a`||https://x.com/a/status/1||` \u820a\u7248\u6703\u88ab\u6293\u6210
+# `https://x.com/a/status/1||` \u518d\u6539\u5beb\u6210 `https://fxtwitter.com/a/status/1||/zh-tw`\u2014\u2014
+# bot \u7684\u56de\u8986\u6c92\u6709\u66b4\u96f7\u906e\u7f69\uff0cNSFW \u9810\u89bd\u76f4\u63a5\u5728\u4e00\u822c\u983b\u9053\u9732\u51fa\u4f86\uff0c\u7db2\u5740\u672c\u8eab\u4e5f\u58de\u6389\u3002
+# \u4e0a\u9762\u5df2\u628a `|` \u8207\u53cd\u5f15\u865f\u6392\u9664\u5728\u7db2\u5740\u5b57\u5143\u5916\uff1b\u9019\u88e1\u518d\u628a\u4f7f\u7528\u8005\u300c\u523b\u610f\u85cf\u8d77\u4f86\u300d\u7684\u9023\u7d50\u6574\u500b\u7565\u904e\uff1a
+#   \u66b4\u96f7 ||\u2026||\u3001\u884c\u5167\uff0f\u5340\u584a\u7a0b\u5f0f\u78bc `\u2026`\uff0f```\u2026```\u3001\u4ee5\u53ca <\u7db2\u5740>\uff08Discord \u7684\u300c\u4e0d\u8981\u9810\u89bd\u300d\u5beb\u6cd5\uff09\u3002
+_PROTECTED_SPAN_RE = re.compile(r'\|\|.+?\|\||```.*?```|`[^`\n]+`', re.S)
+
+
+def _visible_urls(content: str):
+    """\u56de\u50b3\u8a0a\u606f\u4e2d\u6c92\u88ab\u85cf\u8d77\u4f86\u7684\u539f\u59cb\u7db2\u5740\u5b57\u4e32\uff08\u9806\u5e8f\u540c\u51fa\u73fe\u9806\u5e8f\uff09\u3002"""
+    if not content:
+        return []
+    protected = [m.span() for m in _PROTECTED_SPAN_RE.finditer(content)]
+    urls = []
+    for m in _URL_RE.finditer(content):
+        start = m.start()
+        if any(p_start <= start < p_end for p_start, p_end in protected):
+            continue
+        if start > 0 and content[start - 1] == '<':
+            continue
+        urls.append(m.group(0))
+    return urls
 
 
 # ──────────────────────────────────────────────────────────────
@@ -361,7 +384,7 @@ def _find_and_fix_links_sync(content: str, enabled: dict, translation: dict = No
     lang = normalize_lang(lang) or DEFAULT_LANG
     b23_resolved = b23_resolved or {}
     results = []
-    urls = _URL_RE.findall(content)
+    urls = _visible_urls(content)
     for raw_url in urls:
         url = _clean_url(raw_url)
         if not url:
@@ -410,7 +433,7 @@ async def find_and_fix_links(content: str, enabled: dict, translation: dict = No
     # 只有訊息裡真的有 b23 短連結、且 B 站修復有開，才花一次網路請求
     b23_candidates = []
     if enabled.get("bilibili", True):
-        for raw_url in _URL_RE.findall(content):
+        for raw_url in _visible_urls(content):
             url = _clean_url(raw_url)
             if url and _B23_RE.match(url):
                 b23_candidates.append(url)
