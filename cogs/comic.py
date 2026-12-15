@@ -23,6 +23,11 @@ from utils import (
     safe_respond,
     guard_context,
 )
+import threading
+
+# 🛠️ 2026-10-15：同一時間只允許一個下載任務在「做 PDF」（記憶體尖峰所在），見 build_chunk_pdf。
+_PDF_BUILD_LOCK = threading.Lock()
+
 import comic_cache  # 🆕 下載結果快取：同一本子重複下載時直接重送上次的連結，省頻寬與時間
 
 try:
@@ -456,8 +461,23 @@ class ComicCog(commands.Cog):
                     album = client.get_album_detail(album_id)
                     if not album:
                         raise ValueError("無法解析該本子，可能不存在或伺服器斷線。")
-                        
-                    album_title = album.title
+
+                    # 🛠️ 2026-10-15 修「下載單話卻抓整部」：禁漫 API 對「章節 ID」回的 album
+                    # 會帶整部作品的 series（實測 1464545＝神祕的桌遊第14話，164 頁，卻回 21 話
+                    # 共 3766 頁），舊版照單全收 → 使用者要 1 話拿到 8 冊；兩個不同話數的 ID
+                    # 防重複機制也擋不住，09:26 同時跑兩份同一部作品，直接把容器撐到 OOM。
+                    # 判斷方式：章節的 series_id ≠ 自己的 ID 就代表「這是某部作品裡的一話」，
+                    # 只下載這一話；series_id == 0（單本）或 == 自己（作品本身）維持原行為。
+                    chapter_only = None
+                    try:
+                        first = client.get_photo_detail(album_id)
+                        series_id = str(getattr(first, '_series_id', 0) or 0)
+                        if series_id not in ("0", str(album_id)) and len(album) > 1:
+                            chapter_only = first
+                    except Exception as pe:
+                        log.warning(f"⚠️ [章節判斷] ID: {album_id} 無法取得章節資訊，照整本處理：{pe!r}")
+
+                    album_title = chapter_only.name if chapter_only is not None else album.title
                     progress_status["title"] = album_title
                     dl_manager.update_progress(album_id, title=album_title)   # 🆕 讓 /queue 能顯示書名
 
@@ -473,15 +493,18 @@ class ComicCog(commands.Cog):
                     # 路徑由系統管理，從根本上不可能指到程式目錄。
                     local_target_folder = tempfile.mkdtemp(prefix=f"jm_{album_id}_")
                     
-                    photos = getattr(album, 'photo_list', []) or list(getattr(album, 'photo_dict', {}).values())
-                    if not photos: photos = list(album)
+                    def _images_of(photo_detail):
+                        img_list = getattr(photo_detail, 'image_list', []) or list(getattr(photo_detail, 'image_dict', {}).values())
+                        return img_list or list(photo_detail)
 
                     image_details = []
-                    for photo in photos:
-                        photo_detail = client.get_photo_detail(photo.photo_id)
-                        img_list = getattr(photo_detail, 'image_list', []) or list(getattr(photo_detail, 'image_dict', {}).values())
-                        if not img_list: img_list = list(photo_detail)
-                        image_details.extend(img_list)
+                    if chapter_only is not None:
+                        image_details.extend(_images_of(chapter_only))
+                    else:
+                        photos = getattr(album, 'photo_list', []) or list(getattr(album, 'photo_dict', {}).values())
+                        if not photos: photos = list(album)
+                        for photo in photos:
+                            image_details.extend(_images_of(client.get_photo_detail(photo.photo_id)))
                             
                     total_pages = len(image_details)
                     progress_status["total"] = total_pages
@@ -532,52 +555,56 @@ class ComicCog(commands.Cog):
                     IMG2PDF_MAX_PT = 14400  # img2pdf 上限：14400 pt = 200 inch
                     IMG2PDF_MIN_PT = 3
 
-                    def safe_img2pdf_layout(img_path):
-                        """若圖片尺寸換算後超出 PDF 規格，回傳對應 layout_fun；否則回傳 None。"""
+                    def _clamp_layout(imgwidthpx, imgheightpx, ndpi):
+                        """img2pdf 的逐頁 layout：把每一頁「等比例」縮放進 3～14400 pt 之間。
+
+                        🛠️ 2026-10-15 修 OOM：舊版只要整批 500 頁裡有一張超長條漫（> 14400px），
+                        整批就改走 Pillow 降級路徑 —— 把 500 張圖**全部解碼成點陣圖**放在記憶體裡
+                        再一次輸出（一張 800×30000 的 RGB 就 72MB）。09:30:41 切第 5 冊時
+                        機器人 RSS 從 309MB 三秒內衝到 1161MB，容器被砍，第 5～8 冊全部消失。
+                        img2pdf 本身不需要解碼 JPEG（直接把壓縮資料嵌進 PDF），只是預設會拒絕
+                        超出 PDF 規格的頁面尺寸；改用這個 layout_fun 逐頁算尺寸，就永遠走快速路徑。
+                        """
+                        w = img2pdf.px_to_pt(imgwidthpx, ndpi[0])
+                        h = img2pdf.px_to_pt(imgheightpx, ndpi[1])
+                        if max(w, h) > IMG2PDF_MAX_PT:
+                            s = IMG2PDF_MAX_PT / max(w, h)
+                            w, h = w * s, h * s
+                        if min(w, h) < IMG2PDF_MIN_PT:
+                            s = IMG2PDF_MIN_PT / min(w, h)
+                            if max(w, h) * s <= IMG2PDF_MAX_PT:
+                                w, h = w * s, h * s
+                            else:
+                                # 極端長寬比（例如 30000×1）無法等比例同時滿足兩個限制，只好分別夾住
+                                w = min(max(w, IMG2PDF_MIN_PT), IMG2PDF_MAX_PT)
+                                h = min(max(h, IMG2PDF_MIN_PT), IMG2PDF_MAX_PT)
+                        return w, h, w, h
+
+                    def _reencode_jpeg(p):
+                        """把 img2pdf 吃不下的單張圖（壞 EXIF、CMYK、殘缺檔…）重新存成乾淨的 JPEG。
+                        一次只開一張，記憶體尖峰只有一張圖的大小。"""
                         try:
-                            with Image.open(img_path) as im:
-                                w_px, h_px = im.size
-                        except Exception:
-                            return None
-                        max_px = max(w_px, h_px)
-                        if max_px > IMG2PDF_MAX_PT:
-                            safe_dpi = int(max_px / 200.0) + 1
-                            return img2pdf.get_layout_fun((
-                                img2pdf.in_to_pt(w_px / safe_dpi),
-                                img2pdf.in_to_pt(h_px / safe_dpi)
-                            ))
-                        min_px = min(w_px, h_px)
-                        if min_px < IMG2PDF_MIN_PT:
-                            return img2pdf.get_layout_fun((
-                                img2pdf.in_to_pt(max(w_px / 72.0, 1.0)),
-                                img2pdf.in_to_pt(max(h_px / 72.0, 1.0))
-                            ))
-                        return None
+                            with Image.open(p) as im:
+                                im.convert('RGB').save(p, 'JPEG', quality=55)
+                            return True
+                        except Exception as pe:
+                            log.warning(f"⚠️ [PDF chunk] 圖片無法讀取，略過 {p}: {pe}")
+                            return False
 
                     def build_chunk_pdf(chunk_files, out_path):
-                        """將一批圖片路徑合併為單一 PDF 檔案，自動處理尺寸超限。"""
-                        has_custom = any(safe_img2pdf_layout(p) is not None for p in chunk_files)
-
-                        if not has_custom:
-                            # 快速路徑：全部尺寸正常，直接批次轉換
-                            with open(out_path, 'wb') as f:
-                                f.write(img2pdf.convert(chunk_files))
-                        else:
-                            # 降級路徑：用 Pillow 逐張讀取後輸出 PDF（無尺寸限制）
-                            pil_imgs = []
-                            for p in chunk_files:
-                                try:
-                                    pil_imgs.append(Image.open(p).convert('RGB'))
-                                except Exception as pe:
-                                    log.warning(f"⚠️ [PIL chunk] 無法開啟圖片 {p}: {pe}")
-                            if not pil_imgs:
-                                raise ValueError(f"無法讀取任何圖片以產生 PDF：{out_path}")
-                            pil_imgs[0].save(
-                                out_path, format='PDF', save_all=True,
-                                append_images=pil_imgs[1:], resolution=150
-                            )
-                            for im in pil_imgs:
-                                im.close()
+                        """將一批圖片路徑合併為單一 PDF 檔案（全程串流寫檔，不解碼圖片）。"""
+                        # 全域鎖：兩個下載同時做 PDF 是記憶體尖峰疊加的元兇，讓它們排隊做。
+                        with _PDF_BUILD_LOCK:
+                            try:
+                                with open(out_path, 'wb') as f:
+                                    img2pdf.convert(chunk_files, layout_fun=_clamp_layout, outputstream=f)
+                            except Exception as ce:
+                                log.warning(f"⚠️ [PDF chunk] 批次轉換失敗，逐張修復後重試：{ce!r}")
+                                good = [p for p in chunk_files if _reencode_jpeg(p)]
+                                if not good:
+                                    raise ValueError(f"無法讀取任何圖片以產生 PDF：{out_path}")
+                                with open(out_path, 'wb') as f:
+                                    img2pdf.convert(good, layout_fun=_clamp_layout, outputstream=f)
                         gc.collect()
 
                     # ── 逐批下載 → 做 PDF → 交給主執行緒上傳 ────────────────────

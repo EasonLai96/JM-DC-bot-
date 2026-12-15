@@ -34,7 +34,7 @@ except ImportError:
     import logging
     log = logging.getLogger(__name__)
 
-from utils import is_nsfw_allowed, guard_context
+from utils import is_nsfw_allowed, guard_context, safe_respond
 
 try:
     # 🌐 顯示層翻譯（cogs/translate.py）。用 try/except 包住：翻譯是附加功能，
@@ -287,6 +287,23 @@ class NhentaiSearchCog(commands.Cog):
         except Exception:
             log.exception("❌ [nhentai] 隨機推薦發生未預期錯誤")
             await interaction.followup.send("❌ 推薦失敗，請稍後再試。", ephemeral=True)
+
+    # ==========================================
+    # ⚠️ 統一錯誤處理
+    # ==========================================
+    async def cog_app_command_error(self, interaction: discord.Interaction,
+                                    error: app_commands.AppCommandError):
+        """🆕 原本這個 cog 沒有錯誤處理：/nhrandom 連按觸發 10 秒冷卻時，例外會一路
+        丟到 tree.on_error，被記成 ERROR 等級的「☠️ 指令崩潰」，使用者也只看到
+        「未知的內部錯誤」。比照 cogs/nhentai.py，冷卻改成友善提示。"""
+        if isinstance(error, app_commands.CommandOnCooldown):
+            await safe_respond(
+                interaction,
+                f"⏳ 指令冷卻中，請於 **{error.retry_after:.1f}** 秒後再試一次。",
+            )
+            return
+        log.error(f"❌ [nhentai_search 指令] 未預期的指令錯誤：{error!r}")
+        await safe_respond(interaction, "❌ 指令執行時發生未預期錯誤，請稍後再試。")
 
     async def cog_unload(self):
         if self.session and not self.session.closed:
