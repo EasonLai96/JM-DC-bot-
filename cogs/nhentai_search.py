@@ -98,7 +98,7 @@ class RandomRecommendationView(discord.ui.View):
 
     @discord.ui.button(label="🎲 Random", style=discord.ButtonStyle.primary)
     async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         if not is_nsfw_channel(interaction):
             await interaction.response.send_message(
@@ -111,7 +111,9 @@ class RandomRecommendationView(discord.ui.View):
         try:
             async with self.cog.random_lock:
                 embed, gallery_id = await self.cog.build_random_embed()
-            await interaction.message.edit(embed=embed, view=self)
+            # 🛠️ 2026-12-16：改走 interaction token。原本用 message.edit() 是以機器人
+            #    身分改頻道訊息，在機器人不在的伺服器（使用者安裝）會被 Discord 回 403。
+            await interaction.edit_original_response(embed=embed, view=self)
             log.info(f"✅ [nhentai] 按鈕隨機推薦 user={interaction.user.id} id={gallery_id}")
         except (PermissionError, RuntimeError, ValueError, FileNotFoundError) as error:
             await interaction.followup.send(f"❌ 推薦失敗：{error}", ephemeral=True)
@@ -209,7 +211,7 @@ class NhentaiSearchCog(commands.Cog):
     @app_commands.describe(keyword="標題、角色、作者或標籤關鍵字", page="結果頁碼，預設第 1 頁")
     @app_commands.checks.cooldown(1, 8.0, key=lambda interaction: interaction.user.id)
     async def nh_search(self, interaction: discord.Interaction, keyword: str, page: app_commands.Range[int, 1, 100] = 1):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         if not is_nsfw_channel(interaction):
             await interaction.response.send_message(
@@ -267,7 +269,7 @@ class NhentaiSearchCog(commands.Cog):
     @app_commands.command(name="nhrandom", description="隨機一部 nHentai")
     @app_commands.checks.cooldown(1, 10.0, key=lambda interaction: interaction.user.id)
     async def nh_random(self, interaction: discord.Interaction):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         if not is_nsfw_channel(interaction):
             await interaction.response.send_message(
