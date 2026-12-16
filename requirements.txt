@@ -17,7 +17,7 @@
 discord.py==2.7.1
 
 # ── 非同步 HTTP（nhentai API、Pixeldrain 上傳、翻譯端點、圖片下載、抖音）──
-aiohttp==3.14.1
+aiohttp==3.14.5
 
 # ── 禁漫（JM）下載核心（不鎖版本，原因見上）────────────────────────
 # 會拉進 curl-cffi / pillow / pycryptodome / pyyaml，下面明確列出並鎖版本。
@@ -31,9 +31,9 @@ img2pdf==0.6.3
 python-dotenv==1.2.4
 
 # ── jmcomic 的傳遞依賴（jmcomic 2.7.16 的 Requires-Dist）────────────
-curl-cffi==0.15.0
-pycryptodome==3.23.0
-PyYAML==6.0.3
+curl-cffi==0.17.1
+pycryptodome==4.7.0
+PyYAML==6.0.4
 
 # ── 選用：RAM 監控 ───────────────────────────────────────────────
 # bot_monitor.py 會在 import 失敗時嘗試自動安裝，裝不起來也只會退化為
