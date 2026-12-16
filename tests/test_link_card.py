@@ -82,7 +82,8 @@ def test_facebed_page_card():
     c = link_card.card_from_page("facebook", "Facebook", "o", "f", FACEBED_PAGE)
     assert c.author == "王小明 • 某某社團"
     assert c.text == "#徵學生 第一行\n第二行 & 更多"
-    assert c.subtitle == "😂 👍 863 • 💬 174 • 🔁 65"           # 品牌與時間都拿掉
+    assert c.subtitle == ""                                       # 品牌與時間都拿掉
+    assert c.stats == [("😂👍", "863"), ("💬", "174"), ("🔁", "65")]
     assert c.timestamp == 1797356018                             # 2026/12/16 00:33:38 UTC+07
     assert c.media == [("https://scontent.example/a.jpg", False), ("https://scontent.example/b.jpg", False)]
     assert c.color == 0x0866FF and c.sensitive is False
@@ -98,6 +99,7 @@ def test_activity_json_gives_all_attachments():
     c = link_card.card_from_page("instagram", "Instagram", "o", "f", IG_PAGE, IG_AP)
     assert c.media == [("https://oginstagram.com/offload/X/1", False), ("https://oginstagram.com/offload/X/2", True)]
     assert c.timestamp == 1796135334
+    assert c.stats == [("❤️", "10"), ("💬", "2")] and c.text == "內文"     # 開頭的統計抽出來
     assert link_card.parse_page(IG_PAGE)[1] == "https://oginstagram.com/p/X"
 
 
@@ -110,7 +112,8 @@ def test_ptt_author_and_time():
 def test_pixiv_r18_is_spoilered_and_bilibili_dash_is_empty():
     assert link_card.card_from_page("pixiv", "Pixiv", "o", "f", PIXIV_PAGE).sensitive is True
     bili = link_card.card_from_page("bilibili", "Bilibili", "o", "f", BILI_PAGE)
-    assert bili.text == "" and bili.subtitle == "📺33.3萬 👍9985"
+    assert bili.text == "" and bili.subtitle == ""
+    assert bili.stats == [("📺", "33.3萬"), ("👍", "9,985")]
     assert bili.media == [("https://media.vxbilibili.com/video/BV1/1", True)]
 
 
@@ -118,7 +121,7 @@ def test_fxtwitter_api_card_uses_translation():
     c = link_card.card_from_fxtwitter(TWEET, "https://fxtwitter.com/someone/status/1/zh-tw", FXTWITTER_JSON)
     assert c.author == "Some One (@someone)" and c.avatar == "https://pbs.twimg.com/a.jpg"
     assert c.text == "哈囉世界" and c.translated_from == "English"
-    assert c.subtitle == "💬 1　🔁 2　❤️ 3,000　👁️ 45,000"
+    assert c.stats == [("💬", "1"), ("🔁", "2"), ("❤️", "3,000"), ("👁️", "45K")]
     assert c.media == [("https://pbs.twimg.com/1.jpg", False), ("https://video.twimg.com/2.mp4", True)]
     assert c.sensitive is True and c.timestamp == 1797356914 and c.label == "X"
     assert link_card.card_from_fxtwitter(TWEET, "f", {"code": 404}) is None
@@ -160,9 +163,9 @@ def test_card_layout():
     assert container["type"] == 17 and container["accent_color"] == link_card.PLATFORM_COLORS["twitter"]
     flat = list(_flat(container["components"]))
     texts = [c["content"] for c in flat if c["type"] == 10]
-    assert texts[0] == "**Some One (@someone)**\n-# 💬 1　🔁 2　❤️ 3,000　👁️ 45,000"
+    assert texts[0] == "**Some One (@someone)**"
     assert any(c["type"] == 11 and c["media"]["url"] == "https://pbs.twimg.com/a.jpg" for c in flat)   # 頭像
-    assert "哈囉世界" in texts[1] and "🌐 翻譯自 English" in texts[1]
+    assert texts[1] == "哈囉世界\n-# 🌐 翻譯自英文\n💬 **1**　🔁 **2**　❤️ **3,000**　👁️ **45K**"
     gallery = next(c for c in flat if c["type"] == 12)
     assert [i["media"]["url"] for i in gallery["items"]] == ["https://pbs.twimg.com/1.jpg", "https://video.twimg.com/2.mp4"]
     assert all(i["spoiler"] for i in gallery["items"])                 # 敏感內容加遮罩
@@ -362,3 +365,42 @@ def test_auto_fix_sends_card_and_prunes_failed_media(monkeypatch):
     assert len(edits) == 1                                              # 影片拿掉、改成連結
     texts = [c["content"] for c in _flat(edits[0]["view"].to_components()) if c["type"] == 10]
     assert any("載入失敗" in t for t in texts)
+
+
+# ─────────────── 統計列與內文長度（使用者 2026-12-16：FxTwitter 那種統計樣式、不要全部顯示） ───────────────
+@pytest.mark.parametrize("raw, expected", [
+    ("582", "582"), ("9,457", "9,457"), ("10400", "10.4K"), ("384921", "384.9K"),
+    ("1234567", "1.2M"), ("33.3萬", "33.3萬"), ("12K", "12K"),
+])
+def test_compact_number(raw, expected):
+    assert link_card.compact_number(raw) == expected
+
+
+def test_split_stats_keeps_reddit_info():
+    stats, rest = link_card.split_stats("u/someone on r/csgo - ⬆️ 739 | 💬 18")
+    assert stats == [("⬆️", "739"), ("💬", "18")] and rest == "u/someone on r/csgo"
+
+
+def test_threads_trailing_stats_are_moved_out_of_text():
+    page = """<meta property="og:title" content="@a (@a)"/>
+<meta property="og:description" content="⤴️ 正在回覆 @b&#10;&#10;內容&#10;&#10;❤️ 2   💬 0   🔄 0   ✈️ 13"/>"""
+    c = link_card.card_from_page("threads", "Threads", "o", "f", page)
+    assert c.text == "⤴️ 正在回覆 @b\n\n內容"
+    assert c.stats == [("❤️", "2"), ("💬", "0"), ("🔄", "0"), ("✈️", "13")]
+
+
+def test_text_numbers_without_emoji_are_not_stats():
+    page = """<meta property="og:title" content="t"/>
+<meta property="og:description" content="我有 2 個 💬 問題"/>"""
+    c = link_card.card_from_page("ptt", "PTT", "o", "f", page)
+    assert c.stats == [] and c.text == "我有 2 個 💬 問題"
+
+
+def test_long_text_is_shortened_without_blank_lines():
+    assert link_card.shorten_text("a\n\n\nb\nc\nd\ne\nf", 200, 5) == "a\nb\nc\nd\ne…"
+    assert link_card.shorten_text("短", 200, 5) == "短"
+    assert link_card.shorten_text("字" * 300, 200, 5) == "字" * 199 + "…"
+    card = _card(author="A", text="\n\n".join(f"第{i}行" for i in range(20)),
+                 stats=[("👍", "1"), ("💬", "2")])
+    texts = [c["content"] for c in _flat(_view([card]).to_components()) if c["type"] == 10]
+    assert texts[1] == "第0行\n第1行\n第2行\n第3行\n第4行…\n👍 **1**　💬 **2**"

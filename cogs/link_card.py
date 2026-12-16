@@ -38,8 +38,17 @@ FETCH_TIMEOUT = 8.0            # 每個請求的上限（秒）
 MAX_BODY = 512 * 1024          # 預覽頁最多讀這麼多
 MAX_CARDS = 3                  # 一則訊息最多幾張卡片；超過就用原本的做法
 MAX_MEDIA = 4                  # 每張卡片最多幾個圖片／影片
-MAX_TEXT_SINGLE = 1500         # 一張卡片時內文上限
-MAX_TEXT_MULTI = 700           # 多張卡片時每張的內文上限（整則訊息文字上限 4000）
+# 內文只顯示前幾行（使用者 2026-12-16：全部顯示太佔空間），空白行一律拿掉；要看全文按原文按鈕
+MAX_TEXT_SINGLE, MAX_LINES_SINGLE = 200, 5     # 一張卡片
+MAX_TEXT_MULTI, MAX_LINES_MULTI = 120, 3       # 多張卡片時每張
+# 「🌐 翻譯自…」的語言名稱（FxTwitter 給的是 en 或 English）
+_LANG_NAMES = {
+    "en": "英文", "english": "英文", "ja": "日文", "japanese": "日文", "ko": "韓文", "korean": "韓文",
+    "zh": "中文", "chinese": "中文", "zh-cn": "簡體中文", "es": "西班牙文", "spanish": "西班牙文",
+    "fr": "法文", "french": "法文", "de": "德文", "german": "德文", "ru": "俄文", "russian": "俄文",
+    "th": "泰文", "thai": "泰文", "vi": "越南文", "vietnamese": "越南文", "id": "印尼文",
+    "indonesian": "印尼文", "pt": "葡萄牙文", "portuguese": "葡萄牙文", "it": "義大利文", "italian": "義大利文",
+}
 TAG = "fxjm"
 TAG_CUSTOM_ID = "fixlink:tag"
 
@@ -62,6 +71,13 @@ _FACEBED_TIME_RE = re.compile(r"⌚\s*(\d{4})/(\d{2})/(\d{2}) (\d{2}):(\d{2}):(\
 _TAG_RE = re.compile(r"<(?:meta|link)\s[^>]*>", re.I)
 _ATTR_RE = re.compile(r'([A-Za-z:_-]+)\s*=\s*"([^"]*)"')
 _R18_RE = re.compile(r"#R-?18", re.I)
+# 統計數字：「😂 👍 863」「⬆️ 739」「📺33.3萬」這種「表情＋數字」
+_EMOJI = r"(?:[\u2190-\u2BFF\U0001F000-\U0001FAFF]\uFE0F?)"
+_NUM = r"\d[\d,]*(?:\.\d+)?[KkMm萬億]?"
+_STAT_RE = re.compile(rf"((?:{_EMOJI}\s*)+)({_NUM})")
+_STAT_BLOCK = rf"(?:(?:{_EMOJI}\s*)+{_NUM}[\s•|·]*)"
+_LEAD_STATS_RE = re.compile(rf"^\s*((?:{_STAT_BLOCK}){{2,}})")     # oginstagram：內文開頭「❤️ 9,457  💬 407」
+_TRAIL_STATS_RE = re.compile(rf"((?:{_STAT_BLOCK}){{2,}})\s*$")    # fzthreads：內文結尾「❤️ 2  💬 0  🔄 0」
 _TWEET_ID_RE = re.compile(r"/(?:([A-Za-z0-9_]{1,15})|i(?:/web)?)/status(?:es)?/(\d+)")
 
 
@@ -72,8 +88,9 @@ class Card:
     original: str              # 原始連結（按鈕連過去）
     fixed: str                 # 修復網址（媒體載入失敗時給的備用連結）
     author: str = ""
-    subtitle: str = ""
+    subtitle: str = ""         # 作者下面的小字（看板、PTT 暱稱…）
     text: str = ""
+    stats: List[Tuple[str, str]] = field(default_factory=list)    # [(表情, 數字)]，照 FxTwitter 的樣式排
     media: List[Tuple[str, bool]] = field(default_factory=list)   # [(網址, 是不是影片)]
     timestamp: Optional[int] = None
     avatar: Optional[str] = None
@@ -126,6 +143,31 @@ def _parse_color(value: str) -> Optional[int]:
     return int(m.group(1), 16) if m else None
 
 
+def compact_number(value: str) -> str:
+    """跟 X 一樣：一萬以下加千分位（9,457），以上縮寫（10.4K、384.9K、1.2M）；「33.3萬」照舊。"""
+    v = value.replace(" ", "")
+    if not re.fullmatch(r"\d[\d,]*", v):
+        return v
+    n = int(v.replace(",", ""))
+    for div, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (10_000, "K")):
+        if n >= div:
+            unit = 1_000 if suffix == "K" else div
+            return f"{int(n / unit * 10) / 10:.1f}".rstrip("0").rstrip(".") + suffix
+    return f"{n:,}"
+
+
+def split_stats(text: str) -> Tuple[List[Tuple[str, str]], str]:
+    """把「表情＋數字」抽成統計清單，回傳 (統計, 剩下的文字)。"""
+    stats = [(re.sub(r"\s+", "", e), compact_number(n)) for e, n in _STAT_RE.findall(text or "")]
+    rest = _STAT_RE.sub(" ", text or "")
+    rest = re.sub(r"\s+", " ", rest).strip(" -|/•·")
+    return stats, rest
+
+
+def stats_line(stats) -> str:
+    return "　".join(f"{emoji} **{value}**" for emoji, value in stats)
+
+
 def _subtitle_from_site_name(site_name: str) -> Tuple[str, Optional[int]]:
     """把 og:site_name 裡的品牌拿掉，只留統計（👍 863 • 💬 174…）；facebed 的發文時間另外取出。"""
     ts = None
@@ -147,8 +189,19 @@ def card_from_page(platform, label, original, fixed, page, ap_json=None) -> Card
     card = Card(platform=platform, label=label, original=original, fixed=fixed)
     card.author = _first(metas, "og:title", "twitter:title")
     desc = _first(metas, "og:description", "twitter:description")
-    card.text = "" if desc.strip() in {"-", ""} else desc
-    subtitle, ts = _subtitle_from_site_name(_first(metas, "og:site_name"))
+    text = "" if desc.strip() in {"-", ""} else desc
+    site_rest, ts = _subtitle_from_site_name(_first(metas, "og:site_name"))
+    # site_name 帶統計的（facebed、vxreddit、vxbilibili）：數字放統計列，剩下的（u/x on r/csgo）當小字
+    card.stats, subtitle = split_stats(site_rest)
+    if not card.stats:
+        # oginstagram 把統計放內文開頭、fzthreads 放結尾，抽出來
+        for rx in (_LEAD_STATS_RE, _TRAIL_STATS_RE):
+            m = rx.search(text)
+            if m:
+                card.stats = split_stats(m.group(1))[0]
+                text = (text[:m.start()] + text[m.end():]).strip()
+                break
+    card.text = text
     author_extra = _first(metas, "og:article:author", "article:author")
     if author_extra and not author_extra.startswith("http"):
         subtitle = f"{author_extra}　{subtitle}".strip()
@@ -196,7 +249,7 @@ def card_from_fxtwitter(original, fixed, data) -> Optional[Card]:
     card.text = text
     stats = [("💬", tweet.get("replies")), ("🔁", tweet.get("retweets")),
              ("❤️", tweet.get("likes")), ("👁️", tweet.get("views"))]
-    card.subtitle = "　".join(f"{icon} {n:,}" for icon, n in stats if isinstance(n, int))
+    card.stats = [(icon, compact_number(str(n))) for icon, n in stats if isinstance(n, int)]
     card.timestamp = tweet.get("created_timestamp") if isinstance(tweet.get("created_timestamp"), int) else None
     card.sensitive = bool(tweet.get("possibly_sensitive"))
     card.color = PLATFORM_COLORS["twitter"]
@@ -286,6 +339,16 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
+def shorten_text(text: str, max_chars: int, max_lines: int) -> str:
+    """拿掉空白行，只留前 max_lines 行、max_chars 字；有截掉就加「…」。"""
+    lines = [line.rstrip() for line in (text or "").strip().splitlines() if line.strip()]
+    cut = len(lines) > max_lines
+    out = "\n".join(lines[:max_lines])
+    if len(out) > max_chars:
+        out, cut = out[:max_chars - 1].rstrip(), True
+    return out + ("…" if cut else "")
+
+
 def _esc(text: str) -> str:
     return discord.utils.escape_markdown(text or "", ignore_links=True)
 
@@ -300,7 +363,8 @@ def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optiona
     view = discord.ui.LayoutView(timeout=None)
     if source_jump:
         view.add_item(discord.ui.TextDisplay(f"-# ↪ {source_jump}"))
-    limit = MAX_TEXT_SINGLE if len(cards) == 1 else MAX_TEXT_MULTI
+    max_chars, max_lines = ((MAX_TEXT_SINGLE, MAX_LINES_SINGLE) if len(cards) == 1
+                            else (MAX_TEXT_MULTI, MAX_LINES_MULTI))
     for card in cards:
         children = []
         header = f"**{_esc(_clip(card.author, 200))}**" if card.author else ""
@@ -311,10 +375,14 @@ def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optiona
                                                accessory=discord.ui.Thumbnail(card.avatar)))
         elif header:
             children.append(discord.ui.TextDisplay(header))
-        if card.text:
-            body = _esc(_clip(card.text, limit))
-            if card.translated_from:
-                body += f"\n-# 🌐 翻譯自 {_esc(card.translated_from)}"
+        body = _esc(shorten_text(card.text, max_chars, max_lines)) if card.text else ""
+        if body and card.translated_from:
+            lang = _LANG_NAMES.get(card.translated_from.lower(), card.translated_from)
+            body += f"\n-# 🌐 翻譯自{_esc(lang)}"
+        if card.stats:
+            # 統計列跟 FxTwitter 一樣：正常字級、數字粗體（使用者 2026-12-16 指定的樣式）
+            body = f"{body}\n{stats_line(card.stats[:6])}".strip()
+        if body:
             children.append(discord.ui.TextDisplay(body))
         if card.media:
             children.append(discord.ui.MediaGallery(*(
