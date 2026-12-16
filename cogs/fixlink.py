@@ -706,6 +706,7 @@ TAG_EMOJI_NAME = "fxjm"
 SUPPORTED_LABELS = "、".join(p["label"] for p in PLATFORMS.values())
 MANUAL_COOLDOWN = 5.0                     # 同一個人幾秒內只能用一次
 MANUAL_FAIL_NOTE = "⚠️ 預覽服務暫時抓不到，改貼原始連結："
+MANUAL_DEAD_NOTE = "⚠️ 預覽服務抓不到這篇（可能已刪除、設為私人或限制級），改貼原始連結："
 FIX_MENU_NAME = "修復連結預覽"
 
 
@@ -781,6 +782,17 @@ class FixLinkCog(commands.Cog):
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return
         log.info(f"🔗 [修復連結] 預覽卡片有圖片／影片載入失敗，已改成連結 | 伺服器: [{where}]")
+
+    @staticmethod
+    def _drop_dead(fixes, dead, where: str):
+        """拿掉預覽服務說「不存在」的連結（已刪除、私人、限制級）。
+
+        🛠️ 2026-12-16：作者刪掉的推文，FxTwitter 回「Sorry, that post doesn't exist」，
+        舊流程照樣把原訊息的預覽藏起來、換成錯誤卡片 —— 但 Discord 對原連結還留著快取的預覽，
+        使用者反映「原本看得到的現在不能了」。這種連結乾脆不修。"""
+        for original in dead:
+            log.info(f"🔗 [修復連結] 預覽服務說這篇不存在（已刪除／私人／限制級），不修復 | 伺服器: [{where}] | 原始: {original}")
+        return [f for f in fixes if f[0] not in dead] if dead else fixes
 
     def _start_task(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -862,10 +874,14 @@ class FixLinkCog(commands.Cog):
         if not self._allow_channel(message.channel.id):
             return
 
+        # 🆕 fxjm 卡片（見 cogs/link_card.py）：JM 自己畫預覽；抓不到資料就用原本的做法
+        batch = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
+        fixes = self._drop_dead(fixes, batch.dead, message.guild.name if message.guild else "私訊")
+        if not fixes:
+            return      # 全部都「不存在」：不動原訊息，Discord 原本的預覽（可能是快取）留著
+        cards = batch.cards
         # markdown 注入與 2000 字上限的處理見 build_fix_reply
         reply = build_fix_reply(fixes)
-        # 🆕 fxjm 卡片（見 cogs/link_card.py）：JM 自己畫預覽；抓不到資料就用原本的做法
-        cards = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
 
         suppressed = False
         try:
@@ -998,7 +1014,18 @@ class FixLinkCog(commands.Cog):
         fixes = await find_and_fix_links(content, DEFAULT_ENABLED, translation, lang)
         jump = _jump_url(interaction, source) if source is not None else None
         # 🆕 fxjm 卡片（見 cogs/link_card.py）；抓不到資料或送不出去就用原本的做法
-        cards = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
+        batch = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
+        fixes = self._drop_dead(fixes, batch.dead, _context_label(interaction))
+        if not fixes:
+            # 全部都「不存在」：改貼原始連結（不包 <>），讓 Discord 自己展開原站的預覽
+            note = MANUAL_DEAD_NOTE + "\n" + "\n".join(batch.dead)
+            if jump:
+                note = f"-# ↪ {jump}\n{note}"
+            await interaction.edit_original_response(
+                content=note[:1990], allowed_mentions=discord.AllowedMentions.none(), view=fix_tag_view()
+            )
+            return
+        cards = batch.cards
         if cards:
             try:
                 await interaction.edit_original_response(

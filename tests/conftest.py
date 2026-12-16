@@ -41,5 +41,5 @@ def _no_network_link_cards(monkeypatch, request):
     from cogs import link_card
 
     async def _none(*_a, **_k):
-        return None
+        return link_card.CardBatch()
     monkeypatch.setattr(link_card, "fetch_cards", _none)
