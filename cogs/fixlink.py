@@ -632,6 +632,54 @@ def missing_reply_perms(channel, me) -> list:
     return missing
 
 
+def build_fix_reply(fixes) -> str:
+    """把修復結果排成 `[X](<原始>) • [Fxtwitter](修復)`，一行一個連結（自動與手動共用）。
+
+    🛠️ 修復（markdown 注入）：URL 是使用者可控的字串，直接串進訊息可以注入
+    **粗體**、||暴雷||、``` 等 markdown（例如網址結尾是 ``` 會把整則回覆變成
+    code block → embed 生不出來 → 30 秒後 bot 又自己把訊息刪掉）。
+    🛠️ 修復（H1 的第二條觸發路徑）：超過 2000 字會讓訊息被 HTTP 400 拒絕。
+    實測 679 字含 40 個短連結就會組出 2559 字（換成真實推文網址約 15 個連結就爆）。
+    """
+    lines = [
+        f"[{discord.utils.escape_markdown(label_from_url(original))}](<{original}>) • "
+        f"[{discord.utils.escape_markdown(label_from_url(fixed))}]({_safe_link_target(fixed)})"
+        for original, fixed, _key, _tr in fixes
+    ]
+    reply = '\n'.join(lines)
+    if len(reply) > 1900:
+        reply = reply[:1899] + "…"
+    return reply
+
+
+# ──────────────────────────────────────────────────────────────
+# 🆕 2026-12-16 手動預覽：`/fixlink` 與訊息右鍵「修復連結預覽」
+# ──────────────────────────────────────────────────────────────
+# 為什麼：自動修復靠 on_message，機器人必須在那個伺服器裡才收得到訊息。JM 開了使用者安裝，
+# 使用者在沒邀請 JM 的伺服器也叫得出 JM 的指令，而指令的回覆走 interaction token，
+# 不需要機器人在伺服器裡 —— 所以這兩個入口讓使用者在那種伺服器「直接貼出預覽」，
+# 不用再把連結複製回有裝 JM 的伺服器。（使用者 2026-12-16 提出的需求）
+# 手動是使用者明確要求的，所以不看伺服器的平台開關，全部平台都修；翻譯照伺服器設定（沒設定＝預設）。
+SUPPORTED_LABELS = "、".join(p["label"] for p in PLATFORMS.values())
+MANUAL_COOLDOWN = 5.0                     # 同一個人幾秒內只能用一次
+MANUAL_FAIL_NOTE = "⚠️ 預覽服務暫時抓不到，改貼原始連結："
+FIX_MENU_NAME = "修復連結預覽"
+
+
+def _context_label(interaction) -> str:
+    guild = getattr(interaction, "guild", None)
+    if guild is not None and getattr(guild, "name", ""):
+        return guild.name
+    return "未加入的伺服器" if getattr(interaction, "guild_id", None) else "私訊"
+
+
+def _jump_url(interaction, message) -> str:
+    """右鍵來源訊息的連結。自己組：機器人不在的伺服器裡，Message.guild 可能是空的，
+    discord.py 的 jump_url 會變成私訊格式（@me）的錯誤連結。"""
+    guild_part = getattr(interaction, "guild_id", None) or "@me"
+    return f"https://discord.com/channels/{guild_part}/{interaction.channel_id}/{message.id}"
+
+
 class FixLinkCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -641,6 +689,13 @@ class FixLinkCog(commands.Cog):
         self._verify_tasks: set = set()
         self._channel_cooldown = 5.0     # 同一頻道幾秒內只處理一次
         self._no_perm_logged: dict = {}  # 頻道 id → 上次記錄「缺權限」的時間
+        self._manual_last: dict = {}     # 使用者 id → 上次手動預覽的時間
+        # 右鍵選單不能寫成 cog 裡的裝飾器（discord.py 的限制），要自己建、自己掛上指令樹
+        self._fix_menu = app_commands.ContextMenu(name=FIX_MENU_NAME, callback=self.fix_message_menu)
+        self.bot.tree.add_command(self._fix_menu, override=True)
+
+    async def cog_unload(self):
+        self.bot.tree.remove_command(self._fix_menu.name, type=self._fix_menu.type)
 
     def _can_fix_here(self, message: discord.Message) -> bool:
         """伺服器頻道缺權限時回傳 False，並且每個頻道 6 小時內只記一次 log。"""
@@ -717,20 +772,8 @@ class FixLinkCog(commands.Cog):
         if not self._allow_channel(message.channel.id):
             return
 
-        # 🛠️ 修復（markdown 注入）：URL 是使用者可控的字串，直接串進訊息可以注入
-        # **粗體**、||暴雷||、``` 等 markdown（例如網址結尾是 ``` 會把整則回覆變成
-        # code block → embed 生不出來 → 30 秒後 bot 又自己把訊息刪掉）。
-        lines = [
-            f"[{discord.utils.escape_markdown(label_from_url(original))}](<{original}>) • "
-            f"[{discord.utils.escape_markdown(label_from_url(fixed))}]({_safe_link_target(fixed)})"
-            for original, fixed, _key, _tr in fixes
-        ]
-        reply = '\n'.join(lines)
-
-        # 🛠️ 修復（H1 的第二條觸發路徑）：超過 2000 字會讓 reply 被 HTTP 400 拒絕。
-        # 實測 679 字含 40 個短連結就會組出 2559 字（換成真實推文網址約 15 個連結就爆）。
-        if len(reply) > 1900:
-            reply = reply[:1899] + "…"
+        # markdown 注入與 2000 字上限的處理見 build_fix_reply
+        reply = build_fix_reply(fixes)
 
         suppressed = False
         try:
@@ -803,6 +846,96 @@ class FixLinkCog(commands.Cog):
         log.info(
             f"🔗 [修復連結] 偵測不到 embed，判定修復失敗並自動撤回 | 訊息: {original_message.jump_url}"
         )
+
+    # ──────────────── 🆕 手動預覽（沒邀請 JM 的伺服器也能用） ────────────────
+    def _manual_throttled(self, user_id: int) -> float:
+        """還要等幾秒；0 代表可以用（並記下這次的時間）。"""
+        now = time.monotonic()
+        wait = MANUAL_COOLDOWN - (now - self._manual_last.get(user_id, -MANUAL_COOLDOWN))
+        if wait > 0:
+            return wait
+        self._manual_last[user_id] = now
+        if len(self._manual_last) > 5000:      # 防呆：不要無上限成長
+            cutoff = now - MANUAL_COOLDOWN
+            for uid in [u for u, t in self._manual_last.items() if t < cutoff]:
+                self._manual_last.pop(uid, None)
+        return 0.0
+
+    async def manual_fix(self, interaction: discord.Interaction, content: str, source=None) -> None:
+        """`/fixlink` 與右鍵選單共用：找出連結 → 直接在頻道貼出可預覽的版本。
+
+        全程只用 interaction 的回覆（response／edit_original_response），
+        機器人不在那個伺服器也送得出去；不碰 channel.send、message.edit。
+        """
+        translation, lang = get_translation_settings(self.settings, interaction.guild_id or 0)
+
+        # 先用不連網的版本判斷「有沒有可修的連結」，沒有就馬上回（互動要在 3 秒內回應）
+        if not _find_and_fix_links_sync(content or "", DEFAULT_ENABLED, translation, lang):
+            await interaction.response.send_message(
+                f"❌ 找不到可以修復的連結。\n支援：{SUPPORTED_LABELS}", ephemeral=True
+            )
+            return
+
+        wait = self._manual_throttled(interaction.user.id)
+        if wait:
+            await interaction.response.send_message(f"⏳ 請等 {wait:.0f} 秒再用一次。", ephemeral=True)
+            return
+
+        # b23 短連結要連網解析（最多 4 秒），先 defer 再慢慢做
+        await interaction.response.defer()
+        fixes = await find_and_fix_links(content, DEFAULT_ENABLED, translation, lang)
+        reply = build_fix_reply(fixes)
+        if source is not None:
+            reply = f"-# ↪ {_jump_url(interaction, source)}\n{reply}"
+        await interaction.edit_original_response(
+            content=reply, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+        where = _context_label(interaction)
+        for original, fixed, _key, translated in fixes:
+            log.info(
+                f"🔗 [修復連結] 手動{'（右鍵）' if source is not None else '（/fixlink）'} 伺服器: [{where}] "
+                f"| 使用者: {interaction.user.name}({interaction.user.id}) "
+                f"| 原始: {original} → 修復: {fixed}"
+                + (f" | 🌐 翻譯: {lang}" if translated else "")
+            )
+
+        task = asyncio.create_task(self._verify_manual_embed(interaction, fixes, source))
+        self._verify_tasks.add(task)
+        task.add_done_callback(self._verify_tasks.discard)
+
+    async def _verify_manual_embed(self, interaction: discord.Interaction, fixes, source=None) -> None:
+        """跟自動修復一樣等 30 秒確認預覽有生出來；沒有就把訊息改成原始連結
+        （讓 Discord 至少顯示原站的預覽），而不是刪掉 —— 這是使用者自己叫出來的訊息。"""
+        await asyncio.sleep(EMBED_CHECK_DELAY)
+        try:
+            msg = await interaction.original_response()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        if msg.embeds:
+            return
+        fallback = MANUAL_FAIL_NOTE + "\n" + "\n".join(original for original, _f, _k, _t in fixes)
+        if source is not None:
+            fallback = f"-# ↪ {_jump_url(interaction, source)}\n{fallback}"
+        try:
+            await interaction.edit_original_response(
+                content=fallback[:1990], allowed_mentions=discord.AllowedMentions.none()
+            )
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        log.info(f"🔗 [修復連結] 手動預覽偵測不到 embed，已改貼原始連結 | 伺服器: [{_context_label(interaction)}]")
+
+    @app_commands.command(
+        name="fixlink",
+        description="把 X、Threads、B站、IG 等社群連結貼成預覽（沒邀請 JM 的伺服器也能用）",
+    )
+    @app_commands.describe(連結="貼上社群連結，可以一次貼多個")
+    async def fixlink_command(self, interaction: discord.Interaction, 連結: str):
+        await self.manual_fix(interaction, 連結)
+
+    async def fix_message_menu(self, interaction: discord.Interaction, message: discord.Message):
+        """訊息右鍵 →「應用程式」→「修復連結預覽」：不用複製，直接替那則訊息貼出預覽。"""
+        await self.manual_fix(interaction, message.content, source=message)
 
     @app_commands.command(name="settings", description="設定要修復的連結平台")
     # 讓一般使用者看不到這個指令（122 個伺服器的 / 列表都能少一項）。
