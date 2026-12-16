@@ -197,7 +197,7 @@ class ComicCog(commands.Cog):
     @app_commands.command(name='jmv', description='預覽禁漫本子資訊')
     @app_commands.describe(album_id='請輸入本子 ID 或完整網址')
     async def view_comic(self, interaction: discord.Interaction, album_id: str):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         if not is_nsfw_allowed(interaction.channel):
             await interaction.response.send_message("❌ 此指令包含成人內容，請前往 **開啟年齡限制 (NSFW)** 的頻道中使用！", ephemeral=True)
@@ -263,7 +263,7 @@ class ComicCog(commands.Cog):
     @app_commands.describe(ids='多個本子 ID 或網址，用空白、逗號或換行分隔（例：123456 234567 345678）')
     @app_commands.checks.cooldown(1, 20.0, key=lambda i: i.user.id)
     async def batch_view_comic(self, interaction: discord.Interaction, ids: str):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         if not is_nsfw_allowed(interaction.channel):
             await interaction.response.send_message("❌ 此指令包含成人內容，請前往 **開啟年齡限制 (NSFW)** 的頻道中使用！", ephemeral=True)
