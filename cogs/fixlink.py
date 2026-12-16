@@ -669,6 +669,27 @@ def build_fix_reply(fixes) -> str:
     return reply
 
 
+# 🆕 2026-12-16 修復訊息底下的「fxjm」標籤（使用者要求）
+FIX_TAG_LABEL = "fxjm"
+
+
+def fix_tag_view() -> discord.ui.View:
+    """修復訊息底下那顆灰色、不能按的「fxjm」標籤（自動與手動共用）。
+
+    用按鈕是因為 Discord 只有元件會排在預覽（embed）下面，訊息文字永遠在 embed 上面。
+    送出前先 stop()：discord.py 不會把「已結束」的 View 存進 ViewStore —— 停用的按鈕沒有
+    互動要處理，存了只會讓每則修復訊息在記憶體裡多留一份，直到重啟。
+    必須在 event loop 裡呼叫（View 沒有 loop 時 stop() 不會生效）。
+    """
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(
+        label=FIX_TAG_LABEL, style=discord.ButtonStyle.secondary,
+        disabled=True, custom_id="fixlink:tag",
+    ))
+    view.stop()
+    return view
+
+
 # ──────────────────────────────────────────────────────────────
 # 🆕 2026-12-16 手動預覽：`/fixlink` 與訊息右鍵「修復連結預覽」
 # ──────────────────────────────────────────────────────────────
@@ -810,6 +831,7 @@ class FixLinkCog(commands.Cog):
                 mention_author=False,
                 # 🛡️ 不解析任何提及：回覆內容是由使用者可控的 URL 組出來的
                 allowed_mentions=discord.AllowedMentions.none(),
+                view=fix_tag_view(),
             )
         except (discord.Forbidden, discord.HTTPException) as e:
             log.warning(
@@ -905,7 +927,7 @@ class FixLinkCog(commands.Cog):
         if source is not None:
             reply = f"-# ↪ {_jump_url(interaction, source)}\n{reply}"
         await interaction.edit_original_response(
-            content=reply, allowed_mentions=discord.AllowedMentions.none()
+            content=reply, allowed_mentions=discord.AllowedMentions.none(), view=fix_tag_view()
         )
 
         where = _context_label(interaction)

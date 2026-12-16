@@ -40,6 +40,7 @@ class _Interaction:
         self.user = SimpleNamespace(id=user_id, name="tester")
         self.response = _Response()
         self.edits = []
+        self.views = []
         self._embeds = list(embeds)
         # 只要碰到這兩個就代表走了「機器人身分」的路線，在機器人不在的伺服器會 403
         self.channel = SimpleNamespace(send=self._forbidden)
@@ -47,8 +48,9 @@ class _Interaction:
     async def _forbidden(self, *a, **k):
         raise AssertionError("手動預覽不能用 channel.send")
 
-    async def edit_original_response(self, content=None, allowed_mentions=None):
+    async def edit_original_response(self, content=None, allowed_mentions=None, view=None):
         self.edits.append((content, allowed_mentions))
+        self.views.append(view)
 
     async def original_response(self):
         return SimpleNamespace(embeds=self._embeds)
