@@ -195,7 +195,7 @@ def build_media_embed(bot=None) -> discord.Embed:
     embed.add_field(
         name="🔗 全自動社群預覽修復（無需指令）",
         value="群友發送以下平台的連結時，Bot 會自動修復並貼出完美的嵌入式預覽：\n"
-              "Twitter/X、Threads、Instagram、TikTok、Reddit、Pixiv、Bluesky、Bilibili、PTT。\n"
+              "Twitter/X、Threads、Instagram、Facebook、TikTok、Reddit、Pixiv、Bluesky、Bilibili、PTT。\n"
               "💡 訊息中包含 `fxignore` 即可跳過該則不修復。\n"
               "📌 在沒邀請 JM 的伺服器：用 `/fixlink` 貼上連結，或對訊息按右鍵 →「應用程式」→"
               "「修復連結預覽」，一樣能直接貼出預覽（要先把 JM 加到自己的帳號）。",
