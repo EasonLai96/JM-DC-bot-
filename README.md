@@ -58,6 +58,7 @@
 |---|---|
 | `/profile` `/set_profession` `/set_background` `/reset_background` | 個人檔案卡 |
 | `/settings` | 設定要修復的社群平台（需管理權限） |
+| `/fixlink`、訊息右鍵「修復連結預覽」 | 手動貼出社群連結預覽；沒邀請 JM 的伺服器也能用（使用者安裝） |
 | `/feedback` `/help` | 回饋與指令列表 |
 
 </details>

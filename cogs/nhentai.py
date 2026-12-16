@@ -641,7 +641,7 @@ class NhentaiCog(commands.Cog):
     @app_commands.describe(id_or_url="輸入 nHentai 本子 ID 或完整網址")
     @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     async def nhv(self, interaction: discord.Interaction, id_or_url: str):
-        if await guard_context(interaction, allow_outside_guild=True):
+        if await guard_context(interaction):
             return
         if not is_nsfw_allowed(interaction.channel):
             await interaction.response.send_message(
@@ -903,7 +903,7 @@ class NhentaiCog(commands.Cog):
     @app_commands.describe(ids_or_urls="多個本子 ID 或網址，用空白、逗號或換行分隔")
     @app_commands.checks.cooldown(1, 30.0, key=lambda i: i.user.id)
     async def nh_batch(self, interaction: discord.Interaction, ids_or_urls: str):
-        if await guard_context(interaction, allow_outside_guild=True):
+        if await guard_context(interaction):
             return
         if not is_nsfw_allowed(interaction.channel):
             await interaction.response.send_message(
