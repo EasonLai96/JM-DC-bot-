@@ -97,6 +97,23 @@ PLATFORMS = {
             (r'https?://(?:www\.)?(?:threads\.net|threads\.com)(/.+)', 'https://fzthreads.com'),
         ],
     },
+    # 🆕 2026-12-16 Facebook：使用者回報 facebook.com/share/p/... 在 Discord 沒有預覽。
+    #    facebed.com（GitHub facebed/facebed，持續維護）用 Discordbot UA 實測：分享連結、
+    #    帶 ?mibextid= 的分享連結、社團貼文網址都回傳作者、全文與圖片；一般瀏覽器點進去
+    #    會 302 回 Facebook 原文。只改寫貼文類網址（分享、社團／粉專貼文、Reels、影片、
+    #    相片、相簿、permalink／story），個人頁、粉專首頁、Marketplace 等維持原樣。
+    #    注意：facebed 抓不到（私人社團、已刪除）時回的是「Log in or sign up to view」卡片，
+    #    不是沒有 embed，所以 30 秒檢查不會把這種情形撤回。fb.watch 短網址 facebed 不認，不改寫。
+    "facebook": {
+        "label": "Facebook",
+        "rules": [
+            (r'https?://(?:www\.|m\.|web\.|mbasic\.)?facebook\.com'
+             r'(/(?:share/|reel/|videos/|watch/?\?|story\.php\?|permalink\.php\?'
+             r'|photo(?:\.php)?/?\?|media/set/?\?|groups/[^/?#]+/(?:posts|permalink)/'
+             r'|[A-Za-z0-9._-]+/(?:posts|videos|photos)/).+)',
+             'https://facebed.com'),
+        ],
+    },
     # 🆕 PTT：只改寫文章頁（/bbs/<看板>/M.xxx.A.xxx.html），看板列表等其他頁面維持原樣。
     #    PTT 原站雖有 og:title／og:description，但沒有圖片、作者與時間；八卦板等 18 禁看板的
     #    內文要先通過「已滿 18 歲」頁。fxptt（seriaati/fxptt）2026-10-14 用 Stock、Gossiping
