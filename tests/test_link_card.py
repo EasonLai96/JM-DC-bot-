@@ -454,7 +454,10 @@ def _auto_message(content, replies, edits):
 
     async def reply(content=None, **kwargs):
         replies.append((content, kwargs))
-        return SimpleNamespace(id=10, channel=channel)
+
+        async def edit_reply(**_kw):
+            return None
+        return SimpleNamespace(id=10, channel=channel, edit=edit_reply)
 
     async def edit(**kwargs):
         edits.append(kwargs)
@@ -472,24 +475,85 @@ def _auto_cog():
     return cog
 
 
-def test_auto_fix_leaves_deleted_post_alone(monkeypatch):
+def _in_guild(msg):
+    """讓測試訊息在伺服器裡、而且機器人有管理訊息權限（會隱藏原訊息預覽的情況）。"""
+    perms = SimpleNamespace(manage_messages=True, send_messages=True, send_messages_in_threads=True,
+                            read_message_history=True, embed_links=True)
+    msg.guild = SimpleNamespace(name="測試伺服器", id=5, me=object())
+    msg.channel.permissions_for = lambda _me: perms
+    return msg
+
+
+def test_dead_note_wording():
+    assert fixlink.dead_note(1, False) == "-# ⚠️ 抓不到這篇的預覽：可能已刪除、設為私人，或只有登入才看得到"
+    assert fixlink.dead_note(2, False).startswith("-# ⚠️ 抓不到這 2 篇的預覽：")
+    assert fixlink.dead_note(1, True).startswith("-# ⚠️ 另外 1 篇抓不到預覽：")
+
+
+def test_auto_fix_dead_post_gets_one_line_note(monkeypatch):
     monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
     _fake_cards(monkeypatch, None, dead=[TWEET])
     replies, edits = [], []
-    _run(_auto_cog(), _auto_cog().on_message(_auto_message(f"看 {TWEET}", replies, edits)))
-    assert replies == [] and edits == []          # 沒回覆、也沒把原訊息的預覽藏起來
+    cog = _auto_cog()
+    _run(cog, cog.on_message(_in_guild(_auto_message(f"看 {TWEET}", replies, edits))))
+    assert [r[0] for r in replies] == [fixlink.dead_note(1, False)]
+    assert replies[0][1].get("view") is None and replies[0][1]["mention_author"] is False
+    assert edits == []                            # 原訊息的預覽沒有被藏起來
 
 
-def test_auto_fix_skips_only_the_dead_link(monkeypatch):
+def test_auto_fix_control_suppresses_when_nothing_dead(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    _fake_cards(monkeypatch, None)
+    replies, edits = [], []
+    cog = _auto_cog()
+    _run(cog, cog.on_message(_in_guild(_auto_message(f"看 {TWEET}", replies, edits))))
+    assert edits[0] == {"suppress": True}         # 對照組：同樣的設定下，正常連結會隱藏原預覽
+    assert "抓不到" not in replies[0][0]
+
+
+def test_auto_fix_mixed_text_reply_has_note_and_keeps_preview(monkeypatch):
     monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
     alive = "https://x.com/other/status/42"
     _fake_cards(monkeypatch, None, dead=[TWEET])  # 另一個連結抓不到卡片 → 原本的貼法
     replies, edits = [], []
     cog = _auto_cog()
-    _run(cog, cog.on_message(_auto_message(f"{TWEET} 和 {alive}", replies, edits)))
+    _run(cog, cog.on_message(_in_guild(_auto_message(f"{TWEET} 和 {alive}", replies, edits))))
     assert len(replies) == 1
     content = replies[0][0]
     assert "fxtwitter.com/other/status/42" in content and "1234567890" not in content
+    assert content.endswith("\n" + fixlink.dead_note(1, True))
+    assert edits == []
+
+
+def test_auto_fix_mixed_card_has_note(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    alive = "https://x.com/other/status/42"
+    _fake_cards(monkeypatch, [_card(author="作者", text="內文")], dead=[TWEET])
+    replies, edits = [], []
+    cog = _auto_cog()
+    _run(cog, cog.on_message(_in_guild(_auto_message(f"{TWEET} 和 {alive}", replies, edits))))
+    view = replies[0][1]["view"]
+    assert isinstance(view, discord.ui.LayoutView) and replies[0][0] is None
+    assert view.children[-1].content == fixlink.dead_note(1, True)
+    assert edits == []
+
+
+def test_card_view_note_is_last():
+    assert _view([_card()]).children[-1].__class__ is discord.ui.Container
+    async def build():
+        return link_card.build_card_view([_card()], "", None, "-# 備註")
+    view = asyncio.run(build())
+    assert isinstance(view.children[-1], discord.ui.TextDisplay) and view.children[-1].content == "-# 備註"
+
+
+def test_manual_mixed_card_has_note(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    _fake_cards(monkeypatch, [_card(author="作者")], dead=[TWEET])
+    cog, it = _cog(), _Interaction()
+    loaded = _message_from_view(_view([_card()]), [])
+    it.original_response = lambda: _resolved(loaded)
+    _run(cog, cog.manual_fix(it, f"{TWEET} https://x.com/other/status/42"))
+    assert it.views[0].children[-1].content == fixlink.dead_note(1, True)
 
 
 def test_manual_preview_posts_original_link_when_dead(monkeypatch):
