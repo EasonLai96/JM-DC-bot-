@@ -413,8 +413,12 @@ def tag_button() -> discord.ui.Button:
                              disabled=True, custom_id=TAG_CUSTOM_ID)
 
 
-def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optional[str] = None):
-    """把卡片排成 Components V2 的 LayoutView。必須在 event loop 裡呼叫（見 stop() 的說明）。"""
+def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optional[str] = None,
+                    note: Optional[str] = None):
+    """把卡片排成 Components V2 的 LayoutView。必須在 event loop 裡呼叫（見 stop() 的說明）。
+
+    :param note: 放在所有卡片下面的一行小字（例如「另外 1 篇抓不到預覽」）
+    """
     view = discord.ui.LayoutView(timeout=None)
     if source_jump:
         view.add_item(discord.ui.TextDisplay(f"-# ↪ {source_jump}"))
@@ -456,6 +460,8 @@ def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optiona
             tag_button(),
         ))
         view.add_item(discord.ui.Container(*children, accent_colour=card.color))
+    if note:
+        view.add_item(discord.ui.TextDisplay(note))
     # 停用的按鈕沒有互動要處理：先 stop()，discord.py 就不會把它存進 ViewStore
     view.stop()
     return view

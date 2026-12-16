@@ -689,6 +689,17 @@ def fix_tag_view() -> discord.ui.View:
     return view
 
 
+_DEAD_REASON = "可能已刪除、設為私人，或只有登入才看得到"
+
+
+def dead_note(dead_count: int, has_alive: bool) -> str:
+    """預覽服務說「不存在」的連結，回覆裡放的一行小字（使用者 2026-12-16 要求：不要完全不回）。"""
+    if has_alive:
+        return f"-# ⚠️ 另外 {dead_count} 篇抓不到預覽：{_DEAD_REASON}"
+    which = "這篇" if dead_count == 1 else f"這 {dead_count} 篇"
+    return f"-# ⚠️ 抓不到{which}的預覽：{_DEAD_REASON}"
+
+
 # 平台 key → 顯示名稱（卡片底部按鈕用）
 _PLATFORM_LABELS = {key: cfg["label"] for key, cfg in PLATFORMS.items()}
 # fxjm 卡片底部那個小圖示：機器人的應用程式表情（沒有就用機器人頭像建一個）
@@ -706,7 +717,7 @@ TAG_EMOJI_NAME = "fxjm"
 SUPPORTED_LABELS = "、".join(p["label"] for p in PLATFORMS.values())
 MANUAL_COOLDOWN = 5.0                     # 同一個人幾秒內只能用一次
 MANUAL_FAIL_NOTE = "⚠️ 預覽服務暫時抓不到，改貼原始連結："
-MANUAL_DEAD_NOTE = "⚠️ 預覽服務抓不到這篇（可能已刪除、設為私人或限制級），改貼原始連結："
+MANUAL_DEAD_NOTE = "⚠️ 抓不到這篇的預覽（可能已刪除、設為私人，或只有登入才看得到），改貼原始連結："
 FIX_MENU_NAME = "修復連結預覽"
 
 
@@ -765,10 +776,10 @@ class FixLinkCog(commands.Cog):
         except Exception as e:  # noqa: BLE001
             log.warning(f"⚠️ [修復連結] fxjm 圖示準備失敗（卡片底部只顯示文字）: {e!r}")
 
-    def _card_view(self, cards, source_jump=None):
-        return link_card.build_card_view(cards, getattr(self, "_tag_emoji", ""), source_jump)
+    def _card_view(self, cards, source_jump=None, note=None):
+        return link_card.build_card_view(cards, getattr(self, "_tag_emoji", ""), source_jump, note)
 
-    async def _verify_card_media(self, cards, fetch, edit, where: str, source_jump=None) -> None:
+    async def _verify_card_media(self, cards, fetch, edit, where: str, source_jump=None, note=None) -> None:
         """卡片送出 30 秒後檢查：Discord 抓不到的圖片／影片拿掉，改放「到預覽頁看」的連結。"""
         await asyncio.sleep(EMBED_CHECK_DELAY)
         try:
@@ -778,7 +789,7 @@ class FixLinkCog(commands.Cog):
         if not link_card.prune_failed_media(cards, msg):
             return
         try:
-            await edit(view=self._card_view(cards, source_jump))
+            await edit(view=self._card_view(cards, source_jump, note))
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return
         log.info(f"🔗 [修復連結] 預覽卡片有圖片／影片載入失敗，已改成連結 | 伺服器: [{where}]")
@@ -789,7 +800,7 @@ class FixLinkCog(commands.Cog):
 
         🛠️ 2026-12-16：作者刪掉的推文，FxTwitter 回「Sorry, that post doesn't exist」，
         舊流程照樣把原訊息的預覽藏起來、換成錯誤卡片 —— 但 Discord 對原連結還留著快取的預覽，
-        使用者反映「原本看得到的現在不能了」。這種連結乾脆不修。"""
+        使用者反映「原本看得到的現在不能了」。這種連結不修，只回一行小字說明（見 dead_note）。"""
         for original in dead:
             log.info(f"🔗 [修復連結] 預覽服務說這篇不存在（已刪除／私人／限制級），不修復 | 伺服器: [{where}] | 原始: {original}")
         return [f for f in fixes if f[0] not in dead] if dead else fixes
@@ -876,16 +887,24 @@ class FixLinkCog(commands.Cog):
 
         # 🆕 fxjm 卡片（見 cogs/link_card.py）：JM 自己畫預覽；抓不到資料就用原本的做法
         batch = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
-        fixes = self._drop_dead(fixes, batch.dead, message.guild.name if message.guild else "私訊")
+        where = message.guild.name if message.guild else "私訊"
+        fixes = self._drop_dead(fixes, batch.dead, where)
+        note = dead_note(len(batch.dead), bool(fixes)) if batch.dead else None
         if not fixes:
-            return      # 全部都「不存在」：不動原訊息，Discord 原本的預覽（可能是快取）留著
+            # 全部都「不存在」：只回一行小字，原訊息不動（Discord 原本的預覽可能是快取，留著）
+            try:
+                await message.reply(note, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.Forbidden, discord.HTTPException) as e:
+                log.warning(f"⚠️ [修復連結] 無法在 #{getattr(message.channel, 'name', '?')} 回覆說明: {e!r}")
+            return
         cards = batch.cards
         # markdown 注入與 2000 字上限的處理見 build_fix_reply
-        reply = build_fix_reply(fixes)
+        reply = build_fix_reply(fixes) + (f"\n{note}" if note else "")
 
         suppressed = False
         try:
-            if message.channel.permissions_for(message.guild.me).manage_messages:
+            # 有「不存在」的連結時不隱藏原訊息的預覽：那篇只剩 Discord 原本的預覽看得到
+            if not batch.dead and message.channel.permissions_for(message.guild.me).manage_messages:
                 await message.edit(suppress=True)
                 suppressed = True
         except (AttributeError, discord.Forbidden, discord.HTTPException):
@@ -900,7 +919,7 @@ class FixLinkCog(commands.Cog):
             if cards:
                 try:
                     reply_msg = await message.reply(
-                        view=self._card_view(cards),
+                        view=self._card_view(cards, note=note),
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
@@ -941,8 +960,7 @@ class FixLinkCog(commands.Cog):
         # 🆕 集中保存背景任務的參照（原本是射後不理，無法取消也無法觀察）
         if cards:
             self._start_task(self._verify_card_media(
-                cards, lambda: reply_msg.channel.fetch_message(reply_msg.id), reply_msg.edit,
-                message.guild.name if message.guild else "私訊",
+                cards, lambda: reply_msg.channel.fetch_message(reply_msg.id), reply_msg.edit, where, note=note,
             ))
         else:
             self._start_task(self._verify_embed_or_cleanup(message, reply_msg))
@@ -1025,17 +1043,18 @@ class FixLinkCog(commands.Cog):
                 content=note[:1990], allowed_mentions=discord.AllowedMentions.none(), view=fix_tag_view()
             )
             return
+        note = dead_note(len(batch.dead), True) if batch.dead else None
         cards = batch.cards
         if cards:
             try:
                 await interaction.edit_original_response(
-                    view=self._card_view(cards, jump), allowed_mentions=discord.AllowedMentions.none()
+                    view=self._card_view(cards, jump, note), allowed_mentions=discord.AllowedMentions.none()
                 )
             except discord.HTTPException as e:
                 log.warning(f"⚠️ [修復連結] 預覽卡片送不出去，改用原本的預覽: {e!r}")
                 cards = None
         if not cards:
-            reply = build_fix_reply(fixes)
+            reply = build_fix_reply(fixes) + (f"\n{note}" if note else "")
             if jump:
                 reply = f"-# ↪ {jump}\n{reply}"
             await interaction.edit_original_response(
@@ -1054,7 +1073,7 @@ class FixLinkCog(commands.Cog):
 
         if cards:
             self._start_task(self._verify_card_media(
-                cards, interaction.original_response, interaction.edit_original_response, where, jump,
+                cards, interaction.original_response, interaction.edit_original_response, where, jump, note,
             ))
         else:
             self._start_task(self._verify_manual_embed(interaction, fixes, source))
