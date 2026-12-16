@@ -406,15 +406,68 @@ def page_urls(data: Dict[str, Any]) -> List[str]:
     return urls
 
 
+def _flatten_to_jpeg(path: str) -> Optional[str]:
+    """把 img2pdf 不收的單張圖轉成白底 RGB JPEG，回傳新路徑；完全讀不了就回傳 None。
+
+    一次只開一張圖，記憶體尖峰只有一張圖的大小。透明通道（RGBA／LA／帶透明色的
+    調色盤圖）會先疊在白底上，避免透明處在 PDF 裡變成黑色。"""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as im:
+            im.load()
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGB", rgba.size, (255, 255, 255))
+                flat.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                flat = im.convert("RGB")
+            new_path = os.path.splitext(path)[0] + ".flat.jpg"
+            flat.save(new_path, "JPEG", quality=90)
+        return new_path
+    except Exception as error:
+        log.warning(f"⚠️ [nhentai] 圖片無法讀取，略過 {os.path.basename(path)}: {error!r}")
+        return None
+
+
 def build_pdf(image_paths: List[str], output_path: str) -> None:
-    """Convert downloaded page images to one PDF without loading them all into RAM."""
+    """Convert downloaded page images to one PDF without loading them all into RAM.
+
+    🛠️ 2026-12-15 修「整本下載失敗」：
+      * 10/28、12/11 有兩本因為頁面圖片帶透明通道 → img2pdf 丟 AlphaChannelError；
+      * 10/27 有一本因為 EXIF 旋轉值是 0 → img2pdf 丟「Invalid rotation (0)」。
+    每次都是整本失敗、使用者連試三次。現在比照 comic.py：先用 rotation=ifvalid 走快速路徑，
+    失敗才逐張檢查，把吃不下的那幾張轉成白底 JPEG 再合併（真的讀不了的頁面才略過）。
+    另外改成 outputstream 串流寫檔，不再把整本 PDF 的 bytes 先放進記憶體。"""
     try:
         import img2pdf
     except ImportError as error:
         raise RuntimeError("缺少 img2pdf 套件，無法建立 PDF。") from error
 
+    rotation = getattr(getattr(img2pdf, "Rotation", None), "ifvalid", None)
+    options = {"rotation": rotation} if rotation is not None else {}
+
+    try:
+        with open(output_path, "wb") as pdf_file:
+            img2pdf.convert(image_paths, outputstream=pdf_file, **options)
+        return
+    except Exception as error:
+        log.warning(f"⚠️ [nhentai] PDF 批次轉換失敗，逐張檢查後重試：{error!r}")
+
+    usable: List[str] = []
+    for path in image_paths:
+        try:
+            img2pdf.convert(path, **options)  # 只檢查這一張吃不吃得下，結果直接丟掉
+            usable.append(path)
+        except Exception:
+            flattened = _flatten_to_jpeg(path)
+            if flattened:
+                usable.append(flattened)
+    if not usable:
+        raise ValueError("沒有任何一頁圖片能轉成 PDF。")
+
     with open(output_path, "wb") as pdf_file:
-        pdf_file.write(img2pdf.convert(image_paths))
+        img2pdf.convert(usable, outputstream=pdf_file, **options)
 
 
 class NhentaiCog(commands.Cog):
@@ -559,8 +612,20 @@ class NhentaiCog(commands.Cog):
             if current_page:
                 await on_progress(current_page, len(urls), "下載圖片中")
 
+        # 🛠️ 2026-12-15 修 H3「某一頁失敗後其他頁還在下載」：asyncio.gather 遇到例外
+        # 不會取消其他協程，剩下幾百頁會繼續佔用全域 CDN 時段好幾分鐘（registry 也已釋放，
+        # 使用者重送會變成重複下載）。改成自己建 task，失敗時全部取消並等它們收尾。
+        page_tasks = [
+            asyncio.create_task(download_page(url, path)) for url, path in zip(urls, image_paths)
+        ]
         try:
-            await asyncio.gather(*(download_page(url, path) for url, path in zip(urls, image_paths)))
+            try:
+                await asyncio.gather(*page_tasks)
+            except BaseException:
+                for task in page_tasks:
+                    task.cancel()
+                await asyncio.gather(*page_tasks, return_exceptions=True)
+                raise
             if on_progress:
                 await on_progress(len(urls), len(urls), "正在合併 PDF")
             await asyncio.to_thread(build_pdf, image_paths, pdf_path)
@@ -757,19 +822,36 @@ class NhentaiCog(commands.Cog):
 
                 total_pages = len(page_urls(data))
 
+                # 🛠️ 2026-12-15 修 H2「下載超過 15 分鐘就整本失敗」：interaction token 只有
+                # 15 分鐘，大本子（或排在別人後面）一超過，edit_original_response 就回 401，
+                # 舊版沒包 try → 例外一路丟出去，已經下載的頁面全部作廢。現在進度更新失敗
+                # 只會停止更新進度條，下載照常完成，結果改發到頻道。
+                progress_alive = True
+
                 async def update_progress(current: int, total: int, stage: str) -> None:
+                    nonlocal progress_alive
+                    if not progress_alive:
+                        return
                     safe_total = max(total, 1)
                     percent = current / safe_total * 100
                     bar_length = 12
                     filled = min(bar_length, int(percent / 100 * bar_length))
                     bar = "🟩" * filled + "⬜" * (bar_length - filled)
-                    await interaction.edit_original_response(
-                        content=(
-                            f"📄 **{stage}**\n"
-                            f"標題：{truncate_text(title, 100)}\n"
-                            f"進度：`[{bar}]` **{percent:.1f}%** ({current}/{total_pages} 頁)"
+                    try:
+                        await interaction.edit_original_response(
+                            content=(
+                                f"📄 **{stage}**\n"
+                                f"標題：{truncate_text(title, 100)}\n"
+                                f"進度：`[{bar}]` **{percent:.1f}%** ({current}/{total_pages} 頁)"
+                            ),
+                            allowed_mentions=discord.AllowedMentions.none(),
                         )
-                    )
+                    except discord.HTTPException as error:
+                        progress_alive = False
+                        log.warning(
+                            f"⚠️ [nhentai] 進度訊息無法更新（{error.status}），之後不再更新進度，"
+                            f"下載繼續 book_id={book_id}"
+                        )
 
                 await update_progress(0, total_pages, "準備下載")
                 cloud_url, size_mb = await self._download_pdf(data, book_id, update_progress)
@@ -785,12 +867,32 @@ class NhentaiCog(commands.Cog):
                 embed.add_field(name="🗂️ 檔案大小", value=f"`{size_mb:.1f} MB`", inline=True)
                 embed.add_field(name="📄 頁數", value=pick_num_pages(data), inline=True)
                 embed.add_field(name="🔗 下載連結", value=f"[點我下載 PDF]({cloud_url})", inline=False)
-                await interaction.followup.send(embed=embed)
-                await interaction.edit_original_response(content="✅ 處理完成。")
+                try:
+                    await interaction.followup.send(embed=embed)
+                except discord.HTTPException:
+                    # token 已過期（超過 15 分鐘）：連結已寫進快取，改直接發到頻道，避免使用者拿不到
+                    await interaction.channel.send(
+                        content=f"{interaction.user.mention} 你要的 PDF 處理好了：",
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                try:
+                    await interaction.edit_original_response(content="✅ 處理完成。")
+                except discord.HTTPException:
+                    pass
                 log.info(f"✅ [nhentai] 下載完成 book_id={book_id} size_mb={size_mb:.1f}")
         except Exception as error:
             log.exception(f"❌ [nhentai] 下載失敗 book_id={book_id}: {error}")
-            await interaction.edit_original_response(content="❌ 處理失敗，請稍後再試。")
+            try:
+                await interaction.edit_original_response(content="❌ 處理失敗，請稍後再試。")
+            except discord.HTTPException:
+                try:
+                    await interaction.channel.send(
+                        content=f"{interaction.user.mention} ❌ 作品 `{book_id}` 處理失敗，請稍後再試。",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                except discord.HTTPException:
+                    pass
         finally:
             await DOWNLOAD_REGISTRY.release(book_id)
 

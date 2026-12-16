@@ -49,8 +49,20 @@ class BotMonitor:
             return "[RAM 狀態 - 無法獲取]"
 
     @staticmethod
+    def guild_label(interaction) -> str:
+        """🛠️ 2026-10-15：使用者安裝（user install）的指令跑在機器人沒加入的伺服器時，
+        discord.py 給的是 name 為空字串的 Guild，舊寫法會印成「伺服器: []」看不出是哪裡。
+        guild_id 有值但沒有名稱 → 顯示「未加入的伺服器(gid)」；完全沒有 guild_id 才是私訊。"""
+        guild = getattr(interaction, "guild", None)
+        name = getattr(guild, "name", "") if guild is not None else ""
+        if name:
+            return name
+        gid = getattr(interaction, "guild_id", None)
+        return f"未加入的伺服器({gid})" if gid else "私訊"
+
+    @staticmethod
     def _get_context(interaction: discord.Interaction):
-        guild_name = interaction.guild.name if interaction.guild else "私訊"
+        guild_name = BotMonitor.guild_label(interaction)
         user_info = f"{interaction.user.name}({interaction.user.id})"
         return guild_name, user_info
 

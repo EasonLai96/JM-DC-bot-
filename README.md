@@ -142,11 +142,30 @@ tools/               開發與驗證工具
 |---|---|
 | `precheck.py` | 啟動前檢查關鍵 import（**改完程式碼、重啟前先跑**） |
 | `test_translate.py` | 翻譯引擎測試（103 項；`--offline` 跳過連網，剩 77 項） |
-| `test_autorestart.py` | 重啟保護邏輯測試（22 項） |
+| `test_autorestart.py` | 重啟保護邏輯測試（25 項） |
+| `ci_guard.py` | 檢查 repo 裡有沒有憑證、玩家資料、日誌（CI 也會跑） |
 | `test_jm_search.py` | 禁漫標題搜尋測試 |
 | `probe_translate.py` | 探測機翻端點（**換主機時先跑這個**） |
 | `audit_corrections.py` | 稽核機翻修正表覆蓋率 |
 | `preview_translation.py` | 用真實資料預覽翻譯效果 |
+
+---
+
+## 測試與 CI
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest                       # tests/：PDF 轉檔、連結隱私、下載中止、全部 cog 載入
+python tools/test_autorestart.py       # 重啟保護
+python tools/test_translate.py --offline
+ruff check .                           # 只擋語法錯誤與未定義名稱
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）在每次 push 到 main、每個 PR，
+以及**每天 02:00（台灣）**自動跑上面全部，外加 `tools/ci_guard.py` 安全檢查。
+套件版本鎖在 `requirements.txt`，只有 jmcomic 不鎖（禁漫改版要靠它出新版才修得好）。
+每天那一次是因為伺服器 04:00 重啟時會自動升級 jmcomic：新版不相容時，重啟前就會先收到失敗通知。
+其他套件由 Dependabot 每週檢查，有新版會開 PR，CI 測過再合併。
 
 ---
 
@@ -155,6 +174,8 @@ tools/               開發與驗證工具
 1. 上傳專案檔案，**不要上傳** `token.env`、`profile_data/`、`.cache/`、`.local/`
 2. 建立 `token.env` 填入憑證
 3. 啟動指令 `python main.py`（首次啟動後指令需幾秒同步）
+4. 面板的 Startup 設定：`REQUIREMENTS_FILE` 填 `requirements.txt`，額外套件（PY_PACKAGES）留空，
+   套件一律由 `requirements.txt` 管理
 
 用 `git pull` 部署時，執行期資料已列在 `.gitignore`，不會因「本地檔案已修改」而失敗。
 

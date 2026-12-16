@@ -288,6 +288,11 @@ class AutoRestartCog(commands.Cog):
         #    而延後通知發生在「決定重啟之前」，那時檔案還不存在（或還是上一次的舊資料），
         #    結果通知永遠送不出去。這裡記在記憶體，開機時再從標記檔補回來。
         self._notify_channel_id: Optional[int] = None
+        # 🆕 2026-12-15：_do_restart 已經開始關閉連線（之後只會結束程序，不會回頭）
+        self._closing = False
+        # 🆕 2026-12-16：「沒有可通知的頻道」只記一次。延後重啟每 15 分鐘會試著通知一次，
+        #    沒有頻道時原本每次都記一行，等兩小時就洗 8 行一模一樣的 log。
+        self._warned_no_channel = False
 
     # ── 生命週期 ────────────────────────────────────────────────
     async def cog_load(self):
@@ -325,7 +330,12 @@ class AutoRestartCog(commands.Cog):
         if not self._restarting:
             self.scheduled_restart.cancel()
         # 🆕 收掉「等待下載完成」的背景任務（重啟中不需要，程序馬上要結束了）
-        _cancel_pending_restart_task(self._pending_restart_task)
+        # 🛠️ 2026-12-15：但「等完下載才重啟」的那條路徑，_do_restart 本身就跑在
+        # _pending_restart_task 裡 —— bot.close() 卸載本 cog 時若取消它，等於自己取消自己，
+        # bot.close() 被腰斬（Discord 連線沒正常關），log 還會多一筆誤導的
+        # 「☠️ 重啟流程被中斷」ERROR（10/28、11/23 各一次）。跟上面 scheduled_restart 同一個坑。
+        if not self._closing:
+            _cancel_pending_restart_task(self._pending_restart_task)
         self._remove_tree_hooks()
 
     # ── 指令樹掛鉤：重啟中攔截 + CommandNotFound 友善處理 ─────────
@@ -480,6 +490,7 @@ class AutoRestartCog(commands.Cog):
         _start_watchdog(WATCHDOG_SECONDS)
         print(f"[自動重啟] ② 看門狗已啟動（{WATCHDOG_SECONDS} 秒後強制結束），開始關閉 Discord 連線...", flush=True)
 
+        self._closing = True
         try:
             try:
                 await asyncio.wait_for(self.bot.close(), timeout=CLOSE_TIMEOUT_SECONDS)
@@ -591,8 +602,11 @@ class AutoRestartCog(commands.Cog):
                     channel_id = None
 
             if not channel_id:
-                log.info("[自動重啟] 沒有可通知的頻道（尚無重啟紀錄），略過頻道通知")
+                if not getattr(self, "_warned_no_channel", False):
+                    log.info("[自動重啟] 沒有可通知的頻道（尚無重啟紀錄），略過頻道通知（之後不再重複記錄）")
+                    self._warned_no_channel = True
                 return
+            self._warned_no_channel = False
             channel = self.bot.get_channel(channel_id)
             if channel is None:
                 channel = await self.bot.fetch_channel(channel_id)

@@ -16,13 +16,14 @@ global_feedback_channel.json
 feedback_settings.json
 cogs/fixlink_settings.json
 restart_flag.json
+# 🆕 2026-12-15：次元股市帳本、歡迎過的伺服器（fun_store.py / stock.py / welcome.py），
+#    內含玩家 Discord ID 與持股 —— 跟 profile_data/ 同等級，絕不能進公開 repo
+fun_data/
+cogs/douyin_settings.json
+tmp/
 
-# ── 執行期產物 ──────────────────────────────────────────────────────
-bot.log
-bot.log.*
-__pycache__/
-*.pyc
-*.pyo
+# ── 伺服器上的手動備份（例如 main.py.bak-oom-20261015、comic.py.bak-fix-20261215）──
+*.bak-*
 
 # pip 快取（.cache/pip/... 內含數百個檔案，與專案無關）
 .cache/
@@ -39,9 +40,19 @@ __pycache__/
 # 若測試中途被中斷而殘留，不該進 repo）
 tools/_scratch_test_tmp/
 
+# ── 執行期產物 ──────────────────────────────────────────────────────
+bot.log
+bot.log.*
+__pycache__/
+*.pyc
+*.pyo
+
 # ── 翻譯功能的執行期快取 ────────────────────────────────────────────
 # 🌐 cogs/translate.py 會把翻好的書名寫進這個檔（30 天有效、上限 2000 筆）。
 # 它純粹是快取，刪掉只會讓下次查詢重新打一次機翻 API，不影響任何資料，
 # 而且會隨使用者查詢不斷改寫 —— 跟 comic_cache.json 一樣不該進 repo。
 cogs/translate_cache.json
 cogs/translate_cache.tmp
+# 測試／lint 快取
+.pytest_cache/
+.ruff_cache/

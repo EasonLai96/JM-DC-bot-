@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 伺服器每天 04:00（台灣）重啟時會 `pip install -U -r requirements.txt`。
+    # 其他套件都鎖了版本，只有 jmcomic 會自動升級（見 requirements.txt 的說明），
+    # 所以每天 02:00（台灣）先用最新版 jmcomic 跑一次完整測試，壞了能在重啟前收到通知。
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"   # 與 Pterodactyl 伺服器（/home/container/.local/lib/python3.11）相同
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  guard:
+    name: 憑證與個資檢查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 掃描被追蹤的檔案
+        run: python tools/ci_guard.py
+
+  lint:
+    name: 語法與未定義名稱
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 安裝 ruff
+        run: pip install -r requirements-dev.txt
+      - name: ruff（只擋語法錯誤、未定義名稱這類「一跑就炸」的問題）
+        run: ruff check --output-format github .
+      - name: 全部 .py 都能編譯
+        run: python -m compileall -q -x '/\.' .
+
+  test:
+    name: 測試
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: 安裝套件（與伺服器一樣抓最新版）
+        run: pip install -U -r requirements.txt -r requirements-dev.txt
+      - name: 記錄實際安裝的版本（出事時拿來跟伺服器比對）
+        run: pip freeze | grep -iE '^(discord\.py|aiohttp|jmcomic|img2pdf|pillow|python-dotenv|curl.cffi)=='  || true
+      - name: pytest（PDF 轉檔、連結隱私、下載中止、全部 cog 載入、安全檢查）
+        run: python -m pytest tests -v
+      - name: 自動重啟保護邏輯（tools/test_autorestart.py）
+        run: python tools/test_autorestart.py
+      - name: 翻譯引擎（tools/test_translate.py，離線模式）
+        run: python tools/test_translate.py --offline

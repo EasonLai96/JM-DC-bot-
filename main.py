@@ -5,6 +5,11 @@ import os
 import discord
 from discord.ext import commands
 from discord import app_commands
+
+# 🔕 全域靜音發言：bot 送出的所有新訊息預設帶 silent=True（不推播通知），
+#    必須在任何 cog 載入、任何訊息送出之前套用。詳見 silent_patch.py。
+import silent_patch
+_SILENT_PATCHED = silent_patch.apply()
 import traceback
 
 if sys.platform == 'win32':
@@ -45,7 +50,10 @@ SENSITIVE_COMMANDS = {"debug_give", "settings", "set_feedback_channel", "setlogc
 
 @bot.event
 async def on_app_command_completion(interaction: discord.Interaction, command: app_commands.AppCommand):
-    guild_name = interaction.guild.name if interaction.guild else "私訊"
+    # 🛠️ 2026-10-15：被 guard_context 擋下的指令已經記過「🚧 情境不符已擋下」，不要再記成功
+    if getattr(interaction, "extras", {}).get("context_blocked"):
+        return
+    guild_name = BotMonitor.guild_label(interaction)
     user_info = f"{interaction.user.name}({interaction.user.id})"
 
     options = interaction.data.get('options', []) if interaction.data else []
@@ -79,7 +87,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         if _has_handler is not None:
             try:
                 if _has_handler():
-                    guild_name = interaction.guild.name if interaction.guild else "私訊"
+                    guild_name = BotMonitor.guild_label(interaction)
                     log.warning(
                         f"⚠️ [指令未執行] /{command.name} | 伺服器: [{guild_name}] "
                         f"| 使用者: {interaction.user}({interaction.user.id}) "
@@ -116,6 +124,7 @@ async def on_ready():
 
     log.info(f'=================================')
     log.info(f' 機器人已成功上線！')
+    log.info(f' 🔕 全域靜音發言已啟用：{", ".join(_SILENT_PATCHED) or "（已套用）"}')
     log.info(f' 機器人名稱: {bot.user.name} (ID: {bot.user.id})')
     log.info(f' 目前連線到 {len(bot.guilds)} 個伺服器')
     log.info(f'=================================')
@@ -125,7 +134,7 @@ async def on_ready():
     # 而 discord.py 的 load_extension 會 `del sys.modules[name]` 後重新匯入 ——
     # 如果 nhentai_search 先載入，它會先建立一份 cogs.nhentai，之後 load_extension
     # 又換成另一份，兩邊就各自持有不同模組（等於兩份 DOWNLOAD_REGISTRY）。
-    cogs_to_load = ['cogs.comic', 'cogs.admin', 'cogs.fixlink', 'cogs.logrelay', 'cogs.feedback', 'cogs.profile_card', 'cogs.economy', 'cogs.casino', 'cogs.Autorestart', 'cogs.nhentai','nhentai_search','cogs.favorites','cogs.translate_admin',]
+    cogs_to_load = ['cogs.comic', 'cogs.admin', 'cogs.fixlink', 'cogs.douyin', 'cogs.logrelay', 'cogs.feedback', 'cogs.profile_card', 'cogs.economy', 'cogs.casino', 'cogs.Autorestart', 'cogs.nhentai','nhentai_search','cogs.favorites','cogs.translate_admin','cogs.stock','cogs.welcome',]
     for cog in cogs_to_load:
         try:
             await bot.load_extension(cog)

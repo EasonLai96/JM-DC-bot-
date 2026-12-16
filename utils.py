@@ -180,6 +180,13 @@ async def guard_context(interaction) -> bool:
     if reason is None:
         return False
 
+    # 🛠️ 2026-10-15：指令被擋下後只是 return，discord.py 仍會觸發 on_app_command_completion，
+    # 於是同一秒同時記了「🚧 情境不符已擋下」和「🟢 指令成功」。這裡打個記號給 main.py 判斷。
+    try:
+        interaction.extras["context_blocked"] = reason
+    except Exception:
+        pass
+
     text = CONTEXT_MSG_NOT_IN_GUILD if reason == "not_in_guild" else CONTEXT_MSG_NO_PERMISSION
     try:
         if interaction.response.is_done():
