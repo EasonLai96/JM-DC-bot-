@@ -142,8 +142,8 @@ async def upload_to_pixeldrain(file_path: str) -> str:
 # 兩分鐘的下載，連結送不出去，還被記成「Pixeldrain 上傳失敗」。
 # 與其做完才失敗，不如一開始就講清楚。
 CONTEXT_MSG_NOT_IN_GUILD = (
-    "❌ 這個伺服器還沒邀請 JM 機器人，請先邀請後再使用。\n"
-    "（在私訊裡使用不受影響）"
+    "❌ 這個伺服器還沒邀請 JM 機器人，成人相關指令要先邀請後才能使用。\n"
+    "（股市、簽到等一般指令不受影響；在私訊裡也都能用）"
 )
 CONTEXT_MSG_NO_PERMISSION = (
     "❌ 我在這個頻道沒有發言權，請給我「檢視頻道」與「傳送訊息」權限。"
@@ -170,14 +170,19 @@ def context_block_reason(interaction) -> str | None:
     return None
 
 
-async def guard_context(interaction) -> bool:
+async def guard_context(interaction, *, allow_outside_guild: bool = False) -> bool:
     """被擋掉回 True（呼叫端直接 return），沒問題回 False。
 
     回覆一律 ephemeral：只有使用者看得到，而且走 token 路線，
     在沒有頻道權限的地方照樣送得出去。
+
+    allow_outside_guild=True：給「只用 interaction 回覆、不碰頻道」的一般指令（例如股市）。
+    🆕 2026-12-16：使用者決定「NSFW 以外的都放」—— 機器人不在的伺服器裡，
+    這類指令照常執行；成人指令仍然擋下（那種情境沒辦法確認是不是 NSFW 頻道，
+    下載也要用 channel.send 傳檔）。沒有發言權（no_permission）的情況維持原樣。
     """
     reason = context_block_reason(interaction)
-    if reason is None:
+    if reason is None or (allow_outside_guild and reason == "not_in_guild"):
         return False
 
     # 🛠️ 2026-10-15：指令被擋下後只是 return，discord.py 仍會觸發 on_app_command_completion，

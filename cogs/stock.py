@@ -288,7 +288,7 @@ class StockMarket(commands.Cog):
     @app_commands.command(name="stock_quote", description="看次元股市行情（不填 = 全市場看板）")
     @app_commands.describe(股票="公司代號或名稱，例如 MOE、萌萌重工")
     async def stock_quote(self, interaction: discord.Interaction, 股票: str = None):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         try:
@@ -341,7 +341,7 @@ class StockMarket(commands.Cog):
     @app_commands.describe(股票="公司代號或名稱", 股數="要買幾股")
     async def stock_buy(self, interaction: discord.Interaction, 股票: str,
                         股數: app_commands.Range[int, 1, MAX_SHARES_PER_ORDER]):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         code = find_company(股票)
@@ -407,7 +407,7 @@ class StockMarket(commands.Cog):
     @app_commands.describe(股票="公司代號或名稱", 股數="要賣幾股（不填 = 全部賣出）")
     async def stock_sell(self, interaction: discord.Interaction, 股票: str,
                          股數: app_commands.Range[int, 1, MAX_SHARES_PER_ORDER] = None):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         code = find_company(股票)
@@ -475,7 +475,7 @@ class StockMarket(commands.Cog):
     @app_commands.command(name="stock_portfolio", description="看自己（或別人）的持股與損益")
     @app_commands.describe(玩家="要查看的玩家（預設自己）")
     async def stock_portfolio(self, interaction: discord.Interaction, 玩家: discord.User = None):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         target = 玩家 or interaction.user
@@ -508,7 +508,7 @@ class StockMarket(commands.Cog):
 
     @app_commands.command(name="stock_rank", description="股神排行榜（已實現＋未實現損益）")
     async def stock_rank(self, interaction: discord.Interaction):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         try:
@@ -540,7 +540,7 @@ class StockMarket(commands.Cog):
 
     @app_commands.command(name="stock_news", description="次元股市最新新聞")
     async def stock_news(self, interaction: discord.Interaction):
-        if await guard_context(interaction):
+        if await guard_context(interaction, allow_outside_guild=True):
             return
         await interaction.response.defer()
         try:
