@@ -142,8 +142,8 @@ async def upload_to_pixeldrain(file_path: str) -> str:
 # 兩分鐘的下載，連結送不出去，還被記成「Pixeldrain 上傳失敗」。
 # 與其做完才失敗，不如一開始就講清楚。
 CONTEXT_MSG_NOT_IN_GUILD = (
-    "❌ 這個伺服器還沒邀請 JM 機器人，下載（/jm、/nh）和收藏指令要先邀請後才能使用。\n"
-    "（預覽、搜尋在 NSFW 頻道可以直接用；股市、簽到等一般指令不受影響；在私訊裡也都能用）"
+    "❌ 這個伺服器還沒邀請 JM 機器人，成人相關指令要先邀請後才能使用。\n"
+    "（股市、簽到等一般指令不受影響；在私訊裡也都能用）"
 )
 CONTEXT_MSG_NO_PERMISSION = (
     "❌ 我在這個頻道沒有發言權，請給我「檢視頻道」與「傳送訊息」權限。"
@@ -176,15 +176,10 @@ async def guard_context(interaction, *, allow_outside_guild: bool = False) -> bo
     回覆一律 ephemeral：只有使用者看得到，而且走 token 路線，
     在沒有頻道權限的地方照樣送得出去。
 
-    allow_outside_guild=True：給「只用 interaction 回覆、不碰頻道」的指令。
-    🆕 2026-12-16：機器人不在的伺服器（使用者安裝）裡這類指令照常執行 ——
-      · 一般指令（股市）：直接放行。
-      · 成人預覽（/jmv、/jmbatch、/nhv、/nhbatch、/nhsearch、/nhrandom、🎲 按鈕）：放行後
-        一定緊接著 is_nsfw_allowed() 檢查。機器人不在時頻道物件是 discord.py 用 interaction
-        附的頻道資料建的，沒有 nsfw 標記就是 False，討論串找不到 parent 也是 False，
-        所以只有 Discord 明確標成年齡限制的頻道才會顯示（tests/test_context_guard.py 有檢查）。
-      · 下載（/jm、/nh 要用 channel.send 傳檔）與收藏指令：不傳這個參數，維持擋下。
-    沒有發言權（no_permission）的情況維持原樣。
+    allow_outside_guild=True：給「只用 interaction 回覆、不碰頻道」的一般指令（例如股市）。
+    🆕 2026-12-16：使用者決定「NSFW 以外的都放」—— 機器人不在的伺服器裡，
+    這類指令照常執行；成人指令仍然擋下（那種情境沒辦法確認是不是 NSFW 頻道，
+    下載也要用 channel.send 傳檔）。沒有發言權（no_permission）的情況維持原樣。
     """
     reason = context_block_reason(interaction)
     if reason is None or (allow_outside_guild and reason == "not_in_guild"):
