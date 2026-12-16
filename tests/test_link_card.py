@@ -276,26 +276,38 @@ def test_fetch_card_twitter_api_then_fallback():
                                             "twitter", "X"))
     assert card.text == "哈囉世界"
     assert session.calls[0][1]["User-Agent"] == link_card.API_UA        # 不用 Discordbot（否則沒有翻譯）
-    empty = _Session({})
-    assert asyncio.run(link_card.fetch_card(empty, TWEET, "https://fxtwitter.com/x", "twitter", "X")) is None
+    # API 說 404（作者刪文）→ DEAD，不再去抓預覽頁
+    gone = _Session({})
+    assert asyncio.run(link_card.fetch_card(gone, TWEET, "https://fxtwitter.com/x", "twitter", "X")) is link_card.DEAD
+    assert len(gone.calls) == 1
 
 
 @pytest.mark.real_cards
 def test_fetch_cards_is_all_or_nothing(monkeypatch):
     async def fake(session, original, fixed, key, label):
-        return None if "bad" in original else _card(platform=key, original=original)
+        if "bad" in original:
+            return None
+        if "gone" in original:
+            return link_card.DEAD
+        return _card(platform=key, original=original)
     monkeypatch.setattr(link_card, "fetch_card", fake)
     good = ("https://x.com/a/status/1", "https://fxtwitter.com/a/status/1", "twitter", False)
     bad = ("https://x.com/bad/status/2", "https://fxtwitter.com/bad/status/2", "twitter", False)
-    assert len(asyncio.run(link_card.fetch_cards([good], {}))) == 1
-    assert asyncio.run(link_card.fetch_cards([good, bad], {})) is None
-    assert asyncio.run(link_card.fetch_cards([good] * (link_card.MAX_CARDS + 1), {})) is None
+    gone = ("https://x.com/gone/status/3", "https://fxtwitter.com/gone/status/3", "twitter", False)
+    run = lambda fixes: asyncio.run(link_card.fetch_cards(fixes, {}))   # noqa: E731
+    assert len(run([good]).cards) == 1 and run([good]).dead == []
+    assert run([good, bad]).cards is None
+    both = run([good, gone])
+    assert len(both.cards) == 1 and both.dead == [gone[0]]
+    only_gone = run([gone])
+    assert only_gone.cards is None and only_gone.dead == [gone[0]]
+    assert run([good] * (link_card.MAX_CARDS + 1)).cards is None
 
 
 # ─────────────── 接到 fixlink ───────────────
-def _fake_cards(monkeypatch, cards):
+def _fake_cards(monkeypatch, cards, dead=()):
     async def fake(fixes, labels):
-        return cards
+        return link_card.CardBatch(cards=cards, dead=list(dead))
     monkeypatch.setattr(link_card, "fetch_cards", fake)
 
 
@@ -404,3 +416,88 @@ def test_long_text_is_shortened_without_blank_lines():
                  stats=[("👍", "1"), ("💬", "2")])
     texts = [c["content"] for c in _flat(_view([card]).to_components()) if c["type"] == 10]
     assert texts[1] == "第0行\n第1行\n第2行\n第3行\n第4行…\n👍 **1**　💬 **2**"
+
+
+# ─────────────── 預覽服務說「不存在」：不修、保留原本的預覽（2026-12-16 刪文推特被畫成錯誤卡片） ───────────────
+def _metas(title, desc="", image=""):
+    page = f'<meta property="og:title" content="{title}"/><meta property="og:description" content="{desc}"/>'
+    if image:
+        page += f'<meta property="og:image" content="{image}"/>'
+    return link_card.parse_page(page)[0]
+
+
+@pytest.mark.parametrize("title, desc, image, expected", [
+    ("FxTwitter", "Sorry, that post doesn&#39;t exist :(", "", True),
+    ("vxTwitter / fixvx", "Failed to scan your link! private/suspended account, deleted tweet", "", True),
+    ("Log in or sign up to view", "See posts, photos and more on Facebook.", "", True),   # facebed 備用卡片
+    ("", "", "", True),
+    ("", "", "https://a/1.jpg", False),
+    ("FxTwitter", "正常的貼文內容", "", False),
+    ("某人 (@someone)", "這篇被 deleted 了嗎？", "", False),     # 一般標題不看內文關鍵字
+])
+def test_is_error_page(title, desc, image, expected):
+    assert link_card.is_error_page(_metas(title, desc, image)) is expected
+
+
+@pytest.mark.real_cards
+def test_error_page_and_404_are_dead_but_server_error_is_not():
+    err = '<meta property="og:title" content="OGInstagram"/><meta property="og:description" content="Post not found"/>'
+    assert asyncio.run(link_card.fetch_card(_Session({"https://og/p/1": (200, err)}), "o", "https://og/p/1",
+                                            "instagram", "Instagram")) is link_card.DEAD
+    assert asyncio.run(link_card.fetch_card(_Session({}), "o", "https://og/p/1", "instagram", "Instagram")) is link_card.DEAD
+    assert asyncio.run(link_card.fetch_card(_Session({"https://og/p/1": (502, "")}), "o", "https://og/p/1",
+                                            "instagram", "Instagram")) is None
+
+
+def _auto_message(content, replies, edits):
+    channel = SimpleNamespace(id=9, name="聊天")
+
+    async def reply(content=None, **kwargs):
+        replies.append((content, kwargs))
+        return SimpleNamespace(id=10, channel=channel)
+
+    async def edit(**kwargs):
+        edits.append(kwargs)
+
+    async def fetch_message(_mid):
+        return SimpleNamespace(embeds=[object()], components=[])
+    channel.fetch_message = fetch_message
+    return SimpleNamespace(author=SimpleNamespace(bot=False, name="t", id=1), content=content,
+                           guild=None, channel=channel, reply=reply, edit=edit)
+
+
+def _auto_cog():
+    cog = _cog()
+    cog._last_channel_handled, cog._channel_cooldown, cog._no_perm_logged = {}, 5.0, {}
+    return cog
+
+
+def test_auto_fix_leaves_deleted_post_alone(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    _fake_cards(monkeypatch, None, dead=[TWEET])
+    replies, edits = [], []
+    _run(_auto_cog(), _auto_cog().on_message(_auto_message(f"看 {TWEET}", replies, edits)))
+    assert replies == [] and edits == []          # 沒回覆、也沒把原訊息的預覽藏起來
+
+
+def test_auto_fix_skips_only_the_dead_link(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    alive = "https://x.com/other/status/42"
+    _fake_cards(monkeypatch, None, dead=[TWEET])  # 另一個連結抓不到卡片 → 原本的貼法
+    replies, edits = [], []
+    cog = _auto_cog()
+    _run(cog, cog.on_message(_auto_message(f"{TWEET} 和 {alive}", replies, edits)))
+    assert len(replies) == 1
+    content = replies[0][0]
+    assert "fxtwitter.com/other/status/42" in content and "1234567890" not in content
+
+
+def test_manual_preview_posts_original_link_when_dead(monkeypatch):
+    monkeypatch.setattr(fixlink, "EMBED_CHECK_DELAY", 0)
+    _fake_cards(monkeypatch, None, dead=[TWEET])
+    cog, it = _cog(), _Interaction(embeds=[object()])
+    _run(cog, cog.manual_fix(it, TWEET))
+    assert len(it.edits) == 1
+    content = it.edits[0][0]
+    assert content.startswith(fixlink.MANUAL_DEAD_NOTE) and f"\n{TWEET}" in content
+    assert f"<{TWEET}>" not in content            # 不包 <>，讓 Discord 展開原站預覽

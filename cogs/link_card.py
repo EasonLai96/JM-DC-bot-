@@ -261,13 +261,14 @@ def card_from_fxtwitter(original, fixed, data) -> Optional[Card]:
 
 
 # ──────────────────────────── 抓資料 ────────────────────────────
-async def _get(session, url, accept=None, ua=UA):
+async def _get(session, url, accept=None, ua=UA) -> Tuple[int, Optional[str]]:
+    """回傳 (HTTP 狀態碼, 內容)；不是 200 時內容是 None。"""
     headers = {"User-Agent": ua}
     if accept:
         headers["Accept"] = accept
     async with session.get(url, headers=headers, allow_redirects=True) as resp:
         if resp.status != 200:
-            return None
+            return resp.status, None
         # 不能用 content.read(n)：它只回「目前到手的一段」，實測 phixiv 只讀到 687 bytes
         chunks, total = [], 0
         async for chunk in resp.content.iter_chunked(64 * 1024):
@@ -275,7 +276,7 @@ async def _get(session, url, accept=None, ua=UA):
             total += len(chunk)
             if total >= MAX_BODY:
                 break
-        return b"".join(chunks)[:MAX_BODY].decode("utf-8", "replace")
+        return resp.status, b"".join(chunks)[:MAX_BODY].decode("utf-8", "replace")
 
 
 def _fxtwitter_api_url(original: str, fixed: str) -> Optional[str]:
@@ -287,50 +288,104 @@ def _fxtwitter_api_url(original: str, fixed: str) -> Optional[str]:
     return f"https://api.fxtwitter.com/{user}/status/{m.group(2)}" + (f"/{lang.group(1)}" if lang else "")
 
 
-async def fetch_card(session, original, fixed, platform, label) -> Optional[Card]:
+class _Dead:
+    """預覽服務明確說「這篇不存在」（已刪除、私人、限制級要登入…）。"""
+
+    def __repr__(self):
+        return "DEAD"
+
+
+DEAD = _Dead()
+
+# 修復服務的錯誤頁：標題只有服務名稱（或空白），內文是錯誤訊息
+_ERROR_PAGE_TITLES = {
+    "fxtwitter", "fixupx", "vxtwitter / fixvx", "vxtwitter", "fixvx", "oginstagram", "fzthreads",
+    "fxtiktok", "fxbluesky", "vixbluesky", "bskyx", "phixiv", "vxreddit", "facebed", "bilifix", "",
+}
+_ERROR_TEXT_RE = re.compile(
+    r"doesn'?t exist|does not exist|not found|failed to scan|couldn'?t find|could not find|"
+    r"unavailable|private|suspended|deleted|error", re.I)
+
+
+def is_error_page(metas) -> bool:
+    """修復服務回的是不是「抓不到這篇」的錯誤頁（2026-12-16：已刪除的推文被畫成
+    「FxTwitter / Sorry, that post doesn't exist :(」卡片，還把原本的預覽藏起來）。"""
+    title = _first(metas, "og:title", "twitter:title").strip()
+    if title.lower() == "log in or sign up to view":       # facebed 抓不到時的備用卡片
+        return True
+    if title.lower() not in _ERROR_PAGE_TITLES:
+        return False
+    desc = _first(metas, "og:description", "twitter:description")
+    if desc:
+        return bool(_ERROR_TEXT_RE.search(desc))
+    # 連內文都沒有：再看有沒有圖片／影片，什麼都沒有才算錯誤頁
+    return not any(v for k, v in metas if k in ("og:image", "og:video", "twitter:player:stream"))
+
+
+async def fetch_card(session, original, fixed, platform, label):
+    """回傳 Card；預覽服務說這篇不存在時回傳 DEAD；其他原因抓不到回傳 None。"""
     try:
         if platform == "twitter":
             api = _fxtwitter_api_url(original, fixed)
             if api:
-                body = await _get(session, api, "application/json", ua=API_UA)
-                card = card_from_fxtwitter(original, fixed, json.loads(body)) if body else None
+                status, body = await _get(session, api, "application/json", ua=API_UA)
+                data = json.loads(body) if body else None
+                if status in (401, 404) or (isinstance(data, dict) and data.get("code") in (401, 404)):
+                    return DEAD
+                card = card_from_fxtwitter(original, fixed, data) if data else None
                 if card and card.is_useful():
                     return card
-        page = await _get(session, fixed)
+        status, page = await _get(session, fixed)
+        if status in (404, 410):
+            return DEAD
         if not page:
             return None
-        _metas, ap_url = parse_page(page)
+        metas, ap_url = parse_page(page)
+        if is_error_page(metas):
+            return DEAD
         ap_json = None
         if ap_url and ap_url.startswith("https://"):
             try:
-                ap_body = await _get(session, ap_url, "application/activity+json")
+                _st, ap_body = await _get(session, ap_url, "application/activity+json")
                 ap_json = json.loads(ap_body) if ap_body else None
             except (ValueError, asyncio.TimeoutError, OSError):
                 ap_json = None
         card = card_from_page(platform, label, original, fixed, page, ap_json)
         return card if card.is_useful() else None
     except Exception as e:  # noqa: BLE001 - 抓不到就退回原本的做法，不能讓整則修復失敗
-        # 私人貼文、已刪除、服務掛掉都會走到這裡，是預期內的情況，記 info 就好
+        # 服務掛掉、逾時都會走到這裡，是預期內的情況，記 info 就好
         log.info(f"🔗 [修復連結] 預覽卡片資料抓取失敗（改用原本的預覽）: {fixed} | {e!r}")
         return None
 
 
-async def fetch_cards(fixes, labels) -> Optional[List[Card]]:
-    """每個修復連結各抓一張卡片；任何一張抓不到就回 None（整則用原本的做法）。
+@dataclass
+class CardBatch:
+    cards: Optional[List[Card]] = None                    # 對應「沒被判定不存在」的連結；有一張抓不到就是 None
+    dead: List[str] = field(default_factory=list)         # 預覽服務說不存在的原始連結
+
+
+async def fetch_cards(fixes, labels) -> CardBatch:
+    """每個修復連結各抓一張卡片。
+
+    - 預覽服務說「不存在」的連結放進 dead：呼叫端不要修它（保留 Discord 原本的預覽）。
+    - 其他連結任何一張抓不到，cards 就是 None（整則用原本的做法）。
 
     :param fixes: find_and_fix_links 的結果 [(原始, 修復, 平台 key, 是否翻譯), ...]
     :param labels: {平台 key: 顯示名稱}
     """
     if not fixes or len(fixes) > MAX_CARDS:
-        return None
+        return CardBatch()
     import aiohttp
     timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT * 2, sock_read=FETCH_TIMEOUT)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        cards = await asyncio.gather(*(
+        results = await asyncio.gather(*(
             fetch_card(session, original, fixed, key, BUTTON_LABELS.get(key, labels.get(key, key)))
             for original, fixed, key, _tr in fixes
         ))
-    return list(cards) if all(cards) else None
+    dead = [fix[0] for fix, r in zip(fixes, results) if r is DEAD]
+    alive = [r for r in results if r is not DEAD]
+    cards = alive if alive and all(isinstance(r, Card) for r in alive) else None
+    return CardBatch(cards=cards, dead=dead)
 
 
 # ──────────────────────────── 畫卡片 ────────────────────────────
