@@ -11,6 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 from logger_config import log
 
+from cogs import link_card
+
 SETTINGS_PATH = os.path.join(os.path.dirname(__file__), "fixlink_settings.json")
 
 # 送出修復訊息後，等待這麼多秒讓 Discord 的連結爬蟲把 embed 抓回來
@@ -682,12 +684,15 @@ def fix_tag_view() -> discord.ui.View:
     必須在 event loop 裡呼叫（View 沒有 loop 時 stop() 不會生效）。
     """
     view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(
-        label=FIX_TAG_LABEL, style=discord.ButtonStyle.secondary,
-        disabled=True, custom_id="fixlink:tag",
-    ))
+    view.add_item(link_card.tag_button())
     view.stop()
     return view
+
+
+# 平台 key → 顯示名稱（卡片底部按鈕用）
+_PLATFORM_LABELS = {key: cfg["label"] for key, cfg in PLATFORMS.items()}
+# fxjm 卡片底部那個小圖示：機器人的應用程式表情（沒有就用機器人頭像建一個）
+TAG_EMOJI_NAME = "fxjm"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -732,8 +737,55 @@ class FixLinkCog(commands.Cog):
         self._fix_menu = app_commands.ContextMenu(name=FIX_MENU_NAME, callback=self.fix_message_menu)
         self.bot.tree.add_command(self._fix_menu, override=True)
 
+    async def cog_load(self):
+        self._tag_emoji = ""
+        self._emoji_task = asyncio.create_task(self._ensure_tag_emoji())
+
     async def cog_unload(self):
         self.bot.tree.remove_command(self._fix_menu.name, type=self._fix_menu.type)
+        task = getattr(self, "_emoji_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _ensure_tag_emoji(self) -> None:
+        """準備卡片底部「fxjm」前面的小圖示（應用程式表情，任何伺服器都顯示得出來）。
+        失敗不影響功能：卡片底部只顯示文字 fxjm。"""
+        try:
+            await self.bot.wait_until_ready()
+            emojis = await self.bot.fetch_application_emojis()
+            emoji = next((e for e in emojis if e.name == TAG_EMOJI_NAME), None)
+            if emoji is None:
+                image = await self.bot.user.display_avatar.with_static_format("png").with_size(128).read()
+                emoji = await self.bot.create_application_emoji(name=TAG_EMOJI_NAME, image=image)
+                log.info("🆕 [修復連結] 已用機器人頭像建立 fxjm 圖示（應用程式表情）")
+            self._tag_emoji = str(emoji)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"⚠️ [修復連結] fxjm 圖示準備失敗（卡片底部只顯示文字）: {e!r}")
+
+    def _card_view(self, cards, source_jump=None):
+        return link_card.build_card_view(cards, getattr(self, "_tag_emoji", ""), source_jump)
+
+    async def _verify_card_media(self, cards, fetch, edit, where: str, source_jump=None) -> None:
+        """卡片送出 30 秒後檢查：Discord 抓不到的圖片／影片拿掉，改放「到預覽頁看」的連結。"""
+        await asyncio.sleep(EMBED_CHECK_DELAY)
+        try:
+            msg = await fetch()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        if not link_card.prune_failed_media(cards, msg):
+            return
+        try:
+            await edit(view=self._card_view(cards, source_jump))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        log.info(f"🔗 [修復連結] 預覽卡片有圖片／影片載入失敗，已改成連結 | 伺服器: [{where}]")
+
+    def _start_task(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._verify_tasks.add(task)
+        task.add_done_callback(self._verify_tasks.discard)
 
     def _can_fix_here(self, message: discord.Message) -> bool:
         """伺服器頻道缺權限時回傳 False，並且每個頻道 6 小時內只記一次 log。"""
@@ -812,6 +864,8 @@ class FixLinkCog(commands.Cog):
 
         # markdown 注入與 2000 字上限的處理見 build_fix_reply
         reply = build_fix_reply(fixes)
+        # 🆕 fxjm 卡片（見 cogs/link_card.py）：JM 自己畫預覽；抓不到資料就用原本的做法
+        cards = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
 
         suppressed = False
         try:
@@ -826,13 +880,27 @@ class FixLinkCog(commands.Cog):
         # 的 403 / 50013，堆疊都停在原本的下一行），使用者的訊息就會**永久**停在「embed
         # 被隱藏且不會還原」的狀態。這裡失敗時立刻把 suppress 還原。
         try:
-            reply_msg = await message.reply(
-                reply,
-                mention_author=False,
-                # 🛡️ 不解析任何提及：回覆內容是由使用者可控的 URL 組出來的
-                allowed_mentions=discord.AllowedMentions.none(),
-                view=fix_tag_view(),
-            )
+            reply_msg = None
+            if cards:
+                try:
+                    reply_msg = await message.reply(
+                        view=self._card_view(cards),
+                        mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.Forbidden:
+                    raise
+                except discord.HTTPException as e:
+                    log.warning(f"⚠️ [修復連結] 預覽卡片送不出去，改用原本的預覽: {e!r}")
+                    cards = None
+            if reply_msg is None:
+                reply_msg = await message.reply(
+                    reply,
+                    mention_author=False,
+                    # 🛡️ 不解析任何提及：回覆內容是由使用者可控的 URL 組出來的
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    view=fix_tag_view(),
+                )
         except (discord.Forbidden, discord.HTTPException) as e:
             log.warning(
                 f"⚠️ [修復連結] 無法在 #{getattr(message.channel, 'name', '?')} 回覆修復訊息"
@@ -851,12 +919,17 @@ class FixLinkCog(commands.Cog):
                 f"| 使用者: {message.author.name}({message.author.id}) "
                 f"| 原始: {original} → 修復: {fixed}"
                 + (f" | 🌐 翻譯: {lang}" if translated else "")
+                + (" | 🃏 卡片" if cards else "")
             )
 
         # 🆕 集中保存背景任務的參照（原本是射後不理，無法取消也無法觀察）
-        task = asyncio.create_task(self._verify_embed_or_cleanup(message, reply_msg))
-        self._verify_tasks.add(task)
-        task.add_done_callback(self._verify_tasks.discard)
+        if cards:
+            self._start_task(self._verify_card_media(
+                cards, lambda: reply_msg.channel.fetch_message(reply_msg.id), reply_msg.edit,
+                message.guild.name if message.guild else "私訊",
+            ))
+        else:
+            self._start_task(self._verify_embed_or_cleanup(message, reply_msg))
 
     async def _verify_embed_or_cleanup(self, original_message: discord.Message, reply_message: discord.Message):
         """等一下，確認修復訊息真的有生出 embed；沒有的話代表修復服務掛了，
@@ -923,12 +996,24 @@ class FixLinkCog(commands.Cog):
         # b23 短連結要連網解析（最多 4 秒），先 defer 再慢慢做
         await interaction.response.defer()
         fixes = await find_and_fix_links(content, DEFAULT_ENABLED, translation, lang)
-        reply = build_fix_reply(fixes)
-        if source is not None:
-            reply = f"-# ↪ {_jump_url(interaction, source)}\n{reply}"
-        await interaction.edit_original_response(
-            content=reply, allowed_mentions=discord.AllowedMentions.none(), view=fix_tag_view()
-        )
+        jump = _jump_url(interaction, source) if source is not None else None
+        # 🆕 fxjm 卡片（見 cogs/link_card.py）；抓不到資料或送不出去就用原本的做法
+        cards = await link_card.fetch_cards(fixes, _PLATFORM_LABELS)
+        if cards:
+            try:
+                await interaction.edit_original_response(
+                    view=self._card_view(cards, jump), allowed_mentions=discord.AllowedMentions.none()
+                )
+            except discord.HTTPException as e:
+                log.warning(f"⚠️ [修復連結] 預覽卡片送不出去，改用原本的預覽: {e!r}")
+                cards = None
+        if not cards:
+            reply = build_fix_reply(fixes)
+            if jump:
+                reply = f"-# ↪ {jump}\n{reply}"
+            await interaction.edit_original_response(
+                content=reply, allowed_mentions=discord.AllowedMentions.none(), view=fix_tag_view()
+            )
 
         where = _context_label(interaction)
         for original, fixed, _key, translated in fixes:
@@ -937,11 +1022,15 @@ class FixLinkCog(commands.Cog):
                 f"| 使用者: {interaction.user.name}({interaction.user.id}) "
                 f"| 原始: {original} → 修復: {fixed}"
                 + (f" | 🌐 翻譯: {lang}" if translated else "")
+                + (" | 🃏 卡片" if cards else "")
             )
 
-        task = asyncio.create_task(self._verify_manual_embed(interaction, fixes, source))
-        self._verify_tasks.add(task)
-        task.add_done_callback(self._verify_tasks.discard)
+        if cards:
+            self._start_task(self._verify_card_media(
+                cards, interaction.original_response, interaction.edit_original_response, where, jump,
+            ))
+        else:
+            self._start_task(self._verify_manual_embed(interaction, fixes, source))
 
     async def _verify_manual_embed(self, interaction: discord.Interaction, fixes, source=None) -> None:
         """跟自動修復一樣等 30 秒確認預覽有生出來；沒有就把訊息改成原始連結

@@ -23,3 +23,23 @@ def pytest_sessionstart(session):
     # 工作目錄被換掉會找不到 tests/，退回「從目前目錄遞迴掃描」而誤收 tools/ 底下的腳本。
     # sessionstart 在決定測試範圍之後、匯入測試模組（→ logger_config 建 bot.log）之前執行。
     os.chdir(tempfile.mkdtemp(prefix="jm_pytest_log_"))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_cards: 使用真正的 link_card.fetch_cards（測試自己提供假網路）")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_network_link_cards(monkeypatch, request):
+    """fxjm 預覽卡片會連網抓貼文資料；測試預設一律「抓不到」（走原本的預覽做法），
+    要測卡片的測試加 @pytest.mark.real_cards，並自己把 fetch_card／網路換成假的。"""
+    if request.node.get_closest_marker("real_cards"):
+        return
+    from cogs import link_card
+
+    async def _none(*_a, **_k):
+        return None
+    monkeypatch.setattr(link_card, "fetch_cards", _none)
