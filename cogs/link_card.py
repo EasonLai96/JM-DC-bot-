@@ -223,7 +223,7 @@ def card_from_page(platform, label, original, fixed, page, ap_json=None) -> Card
         video = _first(metas, "og:video:secure_url", "og:video", "twitter:player:stream")
         if video.startswith("http"):
             media.append((video, True))     # 有影片時 og:image 通常只是封面，不另外放
-        else:
+        elif _first(metas, "twitter:card").lower() != "summary":
             for k, v in metas:
                 if k == "og:image" and v.startswith("http") and (v, False) not in media:
                     media.append((v, False))

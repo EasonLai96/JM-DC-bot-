@@ -408,6 +408,58 @@ def test_text_numbers_without_emoji_are_not_stats():
     assert c.stats == [] and c.text == "我有 2 個 💬 問題"
 
 
+def test_summary_card_skips_avatar_og_image_for_threads():
+    page = """<meta property="og:title" content="Andre (@andre.dev.33)"/>
+<meta property="og:description" content="純文字貼文內容&#10;&#10;❤️ 103   💬 60   🔄 1   ✈️ 14"/>
+<meta name="twitter:card" content="summary" />
+<meta property="og:image" content="https://scontent.example/avatar.jpg" />"""
+    c = link_card.card_from_page("threads", "Threads", "o", "f", page)
+    assert c.media == []
+    assert c.avatar is None
+    assert c.author == "Andre (@andre.dev.33)"
+    assert c.text == "純文字貼文內容"
+    assert c.stats == [("❤️", "103"), ("💬", "60"), ("🔄", "1"), ("✈️", "14")]
+    flat = list(_flat(_view([c]).to_components()))
+    assert not any(comp["type"] in (11, 12) for comp in flat)
+
+
+def test_summary_card_skips_avatar_og_image_for_bluesky():
+    page = """<meta property="og:title" content="Bluesky (@bsky.app)"/>
+<meta property="og:description" content="hello"/>
+<meta property="twitter:card" content="summary"/>
+<meta property="og:image" content="https://cdn.bsky.app/img/avatar/plain/did:plc:x/y"/>"""
+    c = link_card.card_from_page("bluesky", "Bluesky", "o", "f", page)
+    assert c.media == []
+    assert c.avatar is None
+
+
+def test_summary_large_image_keeps_og_image_for_threads():
+    page = """<meta property="og:title" content="Andre (@andre.dev.33)"/>
+<meta property="og:description" content="有圖貼文"/>
+<meta name="twitter:card" content="summary_large_image" />
+<meta property="og:image" content="https://scontent.example/photo.jpg" />"""
+    c = link_card.card_from_page("threads", "Threads", "o", "f", page)
+    assert c.media == [("https://scontent.example/photo.jpg", False)]
+
+
+def test_summary_card_still_keeps_video_and_ap_attachments():
+    video_page = """<meta property="og:title" content="作者"/>
+<meta name="twitter:card" content="summary"/>
+<meta property="og:image" content="https://scontent.example/avatar.jpg"/>
+<meta property="og:video" content="https://scontent.example/clip.mp4"/>"""
+    vc = link_card.card_from_page("threads", "Threads", "o", "f", video_page)
+    assert vc.media == [("https://scontent.example/clip.mp4", True)]
+
+    ap_page = """<meta property="og:title" content="作者"/>
+<meta name="twitter:card" content="summary"/>
+<meta property="og:image" content="https://scontent.example/avatar.jpg"/>"""
+    ap_json = {"type": "Note", "attachment": [
+        {"type": "Document", "mediaType": "image/jpeg", "url": "https://scontent.example/att.jpg"},
+    ]}
+    ac = link_card.card_from_page("threads", "Threads", "o", "f", ap_page, ap_json)
+    assert ac.media == [("https://scontent.example/att.jpg", False)]
+
+
 def test_long_text_is_shortened_without_blank_lines():
     assert link_card.shorten_text("a\n\n\nb\nc\nd\ne\nf", 200, 5) == "a\nb\nc\nd\ne…"
     assert link_card.shorten_text("短", 200, 5) == "短"
