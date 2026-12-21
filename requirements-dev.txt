@@ -1,4 +1,4 @@
 # 開發／CI 用（正式環境不需要）
 #     pip install -r requirements.txt -r requirements-dev.txt
-pytest>=8.0
-ruff==0.17.7   # 鎖版本：ruff 新版可能新增規則，避免 CI 無預警變紅
+pytest>=9.2.0
+ruff==0.17.8   # 鎖版本：ruff 新版可能新增規則，避免 CI 無預警變紅
