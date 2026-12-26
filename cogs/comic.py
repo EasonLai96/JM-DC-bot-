@@ -894,13 +894,20 @@ class ComicCog(commands.Cog):
     # ==========================================
     @app_commands.command(name='queue', description='看下載佇列')
     async def queue_status(self, interaction: discord.Interaction):
+        # 🛠️ 2026-12-26：佇列是所有伺服器共用的，舊版把每個人的暱稱、本子 ID、書名公開貼在頻道，
+        # 等於讓不相干的伺服器看到別人在下載什麼。現在只有自己的任務看得到內容，
+        # 別人的只顯示進度（才知道要等多久），整則訊息也只有自己看得到。
+        def is_mine(task) -> bool:
+            return task.user_id == interaction.user.id
+
         snap = dl_manager.snapshot()
         running = snap["running"]
         waiting = snap["waiting"]
 
         if not running and not waiting:
             await interaction.response.send_message(
-                f"✅ 目前沒有下載任務，**{snap['max_concurrent']} 個通道全部閒置中**，可以直接使用 `/jm`。"
+                f"✅ 目前沒有下載任務，**{snap['max_concurrent']} 個通道全部閒置中**，可以直接使用 `/jm`。",
+                ephemeral=True,
             )
             return
 
@@ -925,11 +932,13 @@ class ComicCog(commands.Cog):
                 progress = "🔍 正在解析本子結構…"
             eta = task.eta_seconds()
             eta_text = f"　｜　預估剩餘 **{_fmt_duration(eta)}**" if eta is not None else ""
+            who = f"你的任務　ID `{task.album_id}`" if is_mine(task) else "其他人的任務"
+            title_line = f"📖 {_safe_title(task.title)}\n" if is_mine(task) else ""
             embed.add_field(
-                name=f"🟢 下載中 #{idx}　ID `{task.album_id}`",
+                name=f"🟢 下載中 #{idx}　{who}",
                 value=(
-                    f"📖 {_safe_title(task.title)}\n"
-                    f"👤 {task.user_name}　｜　⏱️ 已執行 {_fmt_duration(now - (task.started_at or now))}\n"
+                    f"{title_line}"
+                    f"⏱️ 已執行 {_fmt_duration(now - (task.started_at or now))}\n"
                     f"📊 {progress}{eta_text}"
                 ),
                 inline=False,
@@ -940,9 +949,10 @@ class ComicCog(commands.Cog):
         for pos, task in enumerate(shown, start=1):
             wait_est = dl_manager.estimate_wait_seconds(pos - 1)
             est_text = f"　｜　預估還要等 **{_fmt_duration(wait_est)}**" if wait_est is not None else ""
+            who = f"你的任務　ID `{task.album_id}`" if is_mine(task) else "其他人的任務"
             embed.add_field(
-                name=f"⏳ 排隊 #{pos}　ID `{task.album_id}`",
-                value=f"👤 {task.user_name}　｜　⏱️ 已等待 {_fmt_duration(now - task.enqueued_at)}{est_text}",
+                name=f"⏳ 排隊 #{pos}　{who}",
+                value=f"⏱️ 已等待 {_fmt_duration(now - task.enqueued_at)}{est_text}",
                 inline=False,
             )
         if len(waiting) > len(shown):
@@ -953,7 +963,7 @@ class ComicCog(commands.Cog):
             )
 
         embed.set_footer(text="💡 預估值依目前下載速度推算，僅供參考　｜　新增下載任務請使用 /jm")
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     # ==========================================
     # ⚠️ 統一錯誤處理

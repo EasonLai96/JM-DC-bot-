@@ -20,11 +20,39 @@ from discord import app_commands
 from discord.ext import commands
 from typing import Optional, Dict
 
-from . import profile_store  # 修正後的相對路徑引入 # 引入剛剛升級好的儲存層
+from . import fun_store, profile_store  # 修正後的相對路徑引入 # 引入剛剛升級好的儲存層
 from logger_config import log
 
 # 玩家鎖快取的硬上限：超過就清掉「目前沒被持有」的鎖，避免長期運行下無上限成長
 _USER_LOCK_CACHE_LIMIT = 5000
+
+# 🛠️ 2026-12-26：簽到改在台灣時間 00:00 換日。伺服器時鐘是 UTC，舊版用 date.today()
+# 等於台灣早上 8 點才換日，半夜簽到會被說「今天已經簽過」。
+# 舊版寫進檔案的是 UTC 日期，最後一筆不會晚於這一天，只給 signin_state() 判斷過渡期用。
+_LAST_UTC_SIGNIN_DATE = "2026-12-26"
+
+
+def signin_dates() -> tuple:
+    """回傳台灣時間的（今天, 昨天），格式 YYYY-MM-DD。"""
+    today = fun_store.tw_now().date()
+    return today.isoformat(), (today - datetime.timedelta(days=1)).isoformat()
+
+
+def signin_state(last_daily: str, today: str) -> str:
+    """依上次簽到日期判斷現在的狀態：new 從沒簽過／done 今天簽過／alive 連續中／broken 斷簽。"""
+    if not last_daily:
+        return "new"
+    if last_daily == today:
+        return "done"
+    day = datetime.timedelta(days=1)
+    today_date = datetime.datetime.strptime(today, "%Y-%m-%d").date()
+    if last_daily == (today_date - day).isoformat():
+        return "alive"
+    # 過渡期：在台灣 00:00～08:00 簽到的人，舊版會記成前一天，換成台灣日期後看起來
+    # 像漏了一天。這種舊紀錄多寬限一天，不要因為改版害人斷簽。
+    if last_daily <= _LAST_UTC_SIGNIN_DATE and last_daily == (today_date - day * 2).isoformat():
+        return "alive"
+    return "broken"
 
 class EconomySystem(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -139,7 +167,7 @@ class EconomySystem(commands.Cog):
             )
             return
             
-        # 限制不超過最大儲存時數
+        # 限制不超過最大儲存時數（從沒領過的人 last_time 是 0，直接給滿儲存池）
         actual_hours = min(elapsed_hours, float(max_hours))
         
         # 基礎獎勵每小時隨機 80~120 MP
@@ -182,7 +210,7 @@ class EconomySystem(commands.Cog):
         )
         embed.add_field(name="🎭 啟動天賦", value=f"`【{talent}】` (目前個人階級: Lv.{level})", inline=True)
         
-        if int(elapsed_hours) >= max_hours:
+        if last_time > 0 and int(elapsed_hours) >= max_hours:
             embed.set_footer(text="⚠️ 提示：你的萌力儲存池先前已達上限滿載，記得定時提領喔！")
             
         await interaction.followup.send(embed=embed)
@@ -264,24 +292,23 @@ class EconomySystem(commands.Cog):
         user_id = interaction.user.id
         
         p_data = await profile_store.get_profile(user_id)
-        last_daily = p_data["last_daily_time"]
         streak = p_data["streak_days"]
         
-        # 判定日期
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
-        yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        # 判定日期（台灣時間）
+        today_str, _ = signin_dates()
+        state = signin_state(p_data["last_daily_time"], today_str)
         
-        if last_daily == today_str:
-            await interaction.followup.send("❌ 你今天已經完成簽到了，明天再來吧！", ephemeral=True)
+        if state == "done":
+            await interaction.followup.send("❌ 你今天已經完成簽到了，明天再來吧！（台灣時間 00:00 換日）", ephemeral=True)
             return
             
         # 計算連續簽到
-        if last_daily == yesterday_str:
+        if state == "alive":
             new_streak = streak + 1
             embed = await self._grant_daily_reward(user_id, p_data, new_streak, today_str)
             await interaction.followup.send(embed=embed)
             return
-        elif last_daily == "":
+        elif state == "new":
             new_streak = 1
             embed = await self._grant_daily_reward(user_id, p_data, new_streak, today_str)
             await interaction.followup.send(embed=embed)
@@ -294,7 +321,7 @@ class EconomySystem(commands.Cog):
                 return
 
             # 🆕 讓玩家自己選擇：接受中斷（歸零重簽）還是花費資源補簽挽回天數
-            view = StreakBreakView(self, interaction.user.id, p_data, streak, today_str, yesterday_str)
+            view = StreakBreakView(self, interaction.user.id)
             await interaction.followup.send(
                 f"😭 哎呀！你中斷了先前連續 `{streak}` 天的簽到！\n"
                 f"請選擇要怎麼處理這次斷簽：",
@@ -498,17 +525,20 @@ class EconomySystem(commands.Cog):
     @app_commands.command(name="reclaim", description="補簽救回連續天數")
     async def reclaim(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        # 與 /daily、斷簽面板共用同一把玩家鎖，避免同一段斷簽被扣兩次補簽費
+        async with self._user_lock(interaction.user.id):
+            await self._reclaim_impl(interaction)
+
+    async def _reclaim_impl(self, interaction: discord.Interaction):
         user_id = interaction.user.id
         
         p_data = await profile_store.get_profile(user_id)
-        last_daily = p_data["last_daily_time"]
         streak = p_data["streak_days"]
         
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
-        yesterday_str = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        today_str, yesterday_str = signin_dates()
         
         # 檢查是否不需要補簽
-        if last_daily == today_str or last_daily == yesterday_str:
+        if signin_state(p_data["last_daily_time"], today_str) in ("done", "alive"):
             await interaction.followup.send("💡 你的時空定錨很穩固，目前連續簽到並未中斷，不需要補簽喔！", ephemeral=True)
             return
             
@@ -561,14 +591,10 @@ class StreakBreakView(discord.ui.View):
       2. 🔮 花費資源補簽：呼叫與 /reclaim 相同的核心邏輯，扣除 MP/DC 挽回斷掉的連續天數，
          並直接完成今天的簽到（不需要再手動輸入一次 /daily）
     """
-    def __init__(self, cog: "EconomySystem", user_id: int, p_data: dict, streak: int, today_str: str, yesterday_str: str):
+    def __init__(self, cog: "EconomySystem", user_id: int):
         super().__init__(timeout=60.0)
         self.cog = cog
         self.user_id = user_id
-        self.p_data = p_data
-        self.streak = streak
-        self.today_str = today_str
-        self.yesterday_str = yesterday_str
         # 🆕 防連點：兩個按鈕都會發放獎勵／扣款，連點兩次會重複執行同一筆交易
         self._busy = False
 
@@ -593,17 +619,47 @@ class StreakBreakView(discord.ui.View):
         for child in self.children:
             child.disabled = True
         try:
-            await interaction.message.edit(view=self)
+            # 按鈕互動 defer 之後，original response 就是這個面板本身
+            await interaction.edit_original_response(view=self)
         except Exception:
             pass  # 訊息可能已被刪除或權限不足，不影響主要功能
+
+    async def _load_if_still_broken(self, interaction: discord.Interaction) -> Optional[dict]:
+        """按下按鈕的當下重讀資料，確認真的還在斷簽；不是的話告訴玩家並回傳 None。
+
+        🛠️ 2026-12-26：舊版直接用「面板打開時」的資料發獎。同時開兩個面板各按一次，
+        就能領兩次簽到獎勵（或補簽完又被另一個面板歸零）。呼叫端必須先拿玩家鎖。
+        """
+        fresh = await profile_store.get_profile(self.user_id)
+        state = signin_state(fresh["last_daily_time"], signin_dates()[0])
+        if state == "broken":
+            return fresh
+        await self._disable_all(interaction)
+        await interaction.followup.send(
+            "✅ 你今天已經簽到過了，這個面板已經失效。" if state == "done"
+            else "✅ 你的連續天數已經接回來了，直接輸入 `/daily` 簽到就好。",
+            ephemeral=True
+        )
+        return None
 
     @discord.ui.button(label="😭 接受中斷（歸零重簽，不花費資源）", style=discord.ButtonStyle.secondary)
     async def accept_break_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._begin(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
-        embed = await self.cog._grant_daily_reward(self.user_id, self.p_data, 1, self.today_str)
-        embed.description = f"你選擇了接受中斷，先前連續 `{self.streak}` 天的紀錄已歸零，從今天重新開始！"
+        try:
+            await interaction.response.defer(ephemeral=True)
+            async with self.cog._user_lock(self.user_id):
+                await self._accept_break(interaction)
+        finally:
+            self._busy = False
+
+    async def _accept_break(self, interaction: discord.Interaction):
+        fresh_data = await self._load_if_still_broken(interaction)
+        if fresh_data is None:
+            return
+        old_streak = fresh_data["streak_days"]
+        embed = await self.cog._grant_daily_reward(self.user_id, fresh_data, 1, signin_dates()[0])
+        embed.description = f"你選擇了接受中斷，先前連續 `{old_streak}` 天的紀錄已歸零，從今天重新開始！"
         await self._disable_all(interaction)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -611,11 +667,22 @@ class StreakBreakView(discord.ui.View):
     async def reclaim_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._begin(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        # 🛠️ 用 finally 放開：舊版餘額不足時沒有重設 _busy，之後想改按「接受中斷」
+        # 會一直顯示「正在處理中」，今天就簽不到了。
+        try:
+            await interaction.response.defer(ephemeral=True)
+            async with self.cog._user_lock(self.user_id):
+                await self._reclaim_and_sign(interaction)
+        finally:
+            self._busy = False
 
+    async def _reclaim_and_sign(self, interaction: discord.Interaction):
         # 用最新資料重新計算費用，避免點擊延遲期間資源已變動
-        fresh_data = await profile_store.get_profile(self.user_id)
-        cost = self.cog.calc_reclaim_cost(fresh_data, self.streak)
+        fresh_data = await self._load_if_still_broken(interaction)
+        if fresh_data is None:
+            return
+        today_str, yesterday_str = signin_dates()
+        cost = self.cog.calc_reclaim_cost(fresh_data, fresh_data["streak_days"])
         N, dc_cost, mp_cost = cost["N"], cost["dc_cost"], cost["mp_cost"]
         discount_factor, target_streak = cost["discount_factor"], cost["target_streak"]
 
@@ -633,12 +700,12 @@ class StreakBreakView(discord.ui.View):
 
         # 執行補簽扣費，接著直接把今天的簽到也一併完成，不需要再輸入一次 /daily
         # 🛠️ _execute_reclaim() 現在是原子操作，回傳 False 代表扣款當下餘額其實不足
-        success = await self.cog._execute_reclaim(self.user_id, cost, self.yesterday_str)
+        success = await self.cog._execute_reclaim(self.user_id, cost, yesterday_str)
         if not success:
             await interaction.followup.send("❌ 補簽失敗：扣款當下時空能量不足（可能剛好被其他操作搶先消耗），請重新確認餘額後再試一次。", ephemeral=True)
             return
         fresh_data["streak_days"] = target_streak
-        embed = await self.cog._grant_daily_reward(self.user_id, fresh_data, target_streak + 1, self.today_str)
+        embed = await self.cog._grant_daily_reward(self.user_id, fresh_data, target_streak + 1, today_str)
 
         mp_cost_str = profile_store.format_cn_number(mp_cost)
         embed.description = (
@@ -661,6 +728,14 @@ class UpgradeButtonView(discord.ui.View):
             self.children[0].disabled = True
             self.children[0].label = "已達最高極限階級"
 
+    async def _reject_stale(self, interaction: discord.Interaction, level: int):
+        """等級已經跟面板不同（例如在另一個面板升級過了）：不扣錢，請玩家重開面板。"""
+        await interaction.response.send_message(
+            f"💡 你現在已經是 **Lv.{level}**，這個面板是舊的，沒有扣款。\n"
+            f"請重新輸入 `/level_info` 再升級。",
+            ephemeral=True
+        )
+
     @discord.ui.button(label="🔼 申請晉升下一階級", style=discord.ButtonStyle.success)
     async def upgrade_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         # 嚴格驗證按按鈕的人是不是指令發起者
@@ -674,6 +749,11 @@ class UpgradeButtonView(discord.ui.View):
             return
             
         p_data = await profile_store.get_profile(self.user_id)
+        # 🛠️ 2026-12-26：舊版只看面板打開時的等級，開兩個面板各按一次會為同一級扣兩次錢；
+        # 面板比現在的等級舊很多時，還會把等級「升」回比較低的那一級。
+        if p_data["sign_level"] != self.current_lvl:
+            await self._reject_stale(interaction, p_data["sign_level"])
+            return
         profession = p_data["profession"]
         
         # 獲取升級所需消耗
@@ -706,6 +786,10 @@ class UpgradeButtonView(discord.ui.View):
         # 執行扣費升級（原子操作，回傳 False 代表扣款當下餘額其實不足）
         success = await profile_store.execute_upgrade(self.user_id, target_lvl, mp_cost, dc_cost)
         if not success:
+            latest = await profile_store.get_profile(self.user_id)
+            if latest["sign_level"] != self.current_lvl:
+                await self._reject_stale(interaction, latest["sign_level"])
+                return
             await interaction.response.send_message(
                 "❌ 晉升失敗：扣款當下能量餘額不足（可能剛好被其他操作搶先消耗），請重新確認餘額後再試一次。",
                 ephemeral=True
