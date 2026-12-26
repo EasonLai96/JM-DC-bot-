@@ -617,3 +617,27 @@ def test_manual_preview_posts_original_link_when_dead(monkeypatch):
     content = it.edits[0][0]
     assert content.startswith(fixlink.MANUAL_DEAD_NOTE) and f"\n{TWEET}" in content
     assert f"<{TWEET}>" not in content            # 不包 <>，讓 Discord 展開原站預覽
+
+
+def test_each_card_gets_its_own_custom_id():
+    """同一則訊息的 custom_id 重複會被 Discord 整則退回（2026-12-17 正式環境發生過兩次）。"""
+    def ids(count):
+        async def build():
+            return link_card.build_card_view([_card() for _ in range(count)]).to_components()
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("custom_id"):
+                    found.append(node["custom_id"])
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+        walk(asyncio.run(build()))
+        return found
+
+    assert ids(1) == [link_card.TAG_CUSTOM_ID]
+    many = ids(4)
+    assert len(many) == 4 and len(set(many)) == 4
