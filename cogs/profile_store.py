@@ -429,8 +429,9 @@ async def get_profile(user_id: int) -> dict:
         data = _load_raw()
         uid_str = str(user_id)
         if uid_str not in data:
+            # 🛠️ 2026-12-26：last_hourly_time 保持預設的 0（＝從沒領過）。舊版在這裡填現在時間，
+            # 新玩家第一次用 /hourly 一定被拒絕，要等一小時才領得到第一筆。
             data[uid_str] = _new_profile()
-            data[uid_str]["last_hourly_time"] = time.time()  # 新玩家初始化提取時間
             _save_raw(data)
         
         user_data = data[uid_str]
@@ -558,7 +559,6 @@ async def try_spend(user_id: int, mp_cost: int = 0, dc_cost: int = 0) -> tuple:
         uid_str = str(user_id)
         if uid_str not in data:
             data[uid_str] = _new_profile()
-            data[uid_str]["last_hourly_time"] = time.time()
         _ensure_schema(data[uid_str])
 
         cur_mp = data[uid_str].get("moe_point", 0)
@@ -711,6 +711,8 @@ async def execute_upgrade(user_id: int, target_lvl: int, mp_cost: int, dc_cost: 
     中間有數次 await，理論上有極小機率被其他扣款搶先。
     現在把「檢查餘額＋扣款＋升級」全部包進同一次鎖的持有期間內完成，
     餘額不足時完全不會有任何欄位被修改，並回傳 False 讓呼叫端知道要顯示失敗訊息。
+    只能從「前一級」升上來：目前等級不是 target_lvl - 1 也回傳 False、不扣款
+    （同一級不會被扣兩次，也不會被舊面板降級）。
     """
     async with _lock:
         data = _load_raw()
@@ -718,6 +720,8 @@ async def execute_upgrade(user_id: int, target_lvl: int, mp_cost: int, dc_cost: 
         if uid_str not in data:
             data[uid_str] = _new_profile()
         _ensure_schema(data[uid_str])
+        if data[uid_str]["sign_level"] != target_lvl - 1:
+            return False
 
         cur_mp = data[uid_str].get("moe_point", 0)
         cur_dc = data[uid_str].get("dimension_crystal", 0)

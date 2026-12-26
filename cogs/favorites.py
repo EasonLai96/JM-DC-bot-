@@ -7,7 +7,7 @@
 指令：
   • `/favorite`        —— 收藏一本（可加備註）
   • `/unfavorite`      —— 取消收藏
-  • `/favorites`       —— 查看收藏清單（可分頁、可查別人）
+  • `/favorites`       —— 查看自己的收藏清單（可分頁）
   • `/favorites_clear` —— 清空自己的收藏（需二次確認）
 """
 import datetime
@@ -69,7 +69,7 @@ def _entry_line(index: int, item: dict) -> str:
     return line
 
 
-def _build_pages(items: List[dict], owner_display: str, source_name: str, is_self: bool) -> List[discord.Embed]:
+def _build_pages(items: List[dict], source_name: str) -> List[discord.Embed]:
     """把收藏清單切成多個 embed 頁面。"""
     jm_count = sum(1 for it in items if it["source"] == "JM")
     nh_count = sum(1 for it in items if it["source"] == "NH")
@@ -78,7 +78,7 @@ def _build_pages(items: List[dict], owner_display: str, source_name: str, is_sel
     pages: List[discord.Embed] = []
     for page_index, chunk in enumerate(chunks, start=1):
         embed = discord.Embed(
-            title=("⭐ 我的收藏" if is_self else f"⭐ {owner_display} 的收藏") + f"（{source_name}）",
+            title=f"⭐ 我的收藏（{source_name}）",
             color=discord.Color.from_rgb(255, 200, 60),
         )
         description = "\n".join(
@@ -390,35 +390,31 @@ class FavoritesCog(commands.Cog):
     # 📖 收藏清單
     # ==========================================
     @app_commands.command(name="favorites", description="看收藏清單")
-    @app_commands.describe(
-        使用者="要查看誰的收藏（留空 = 自己）",
-        來源="只看某個站台的收藏（留空 = 全部）",
-    )
+    @app_commands.describe(來源="只看某個站台的收藏（留空 = 全部）")
     @app_commands.choices(來源=SOURCE_CHOICES)
     async def favorites(
         self,
         interaction: discord.Interaction,
-        使用者: Optional[discord.User] = None,
         來源: Optional[str] = None,
     ):
+        # 🛠️ 2026-12-26：拿掉「使用者」選項。收藏的是成人作品，舊版任何人都能指定別人、
+        # 看到對方的完整清單和備註，本人不會知道。現在只能看自己的。
         if not await self._nsfw_guard(interaction):
             return
 
-        target = 使用者 or interaction.user
-        items = await favorites_store.list_favorites(target.id, 來源)
+        items = await favorites_store.list_favorites(interaction.user.id, 來源)
 
         if not items:
-            who = "你" if target.id == interaction.user.id else f"{target.display_name} "
             extra = f"（{favorites_store.source_label(來源)}）" if 來源 else ""
             await safe_respond(
                 interaction,
-                f"📭 {who}還沒有任何收藏{extra}。\n"
+                f"📭 你還沒有任何收藏{extra}。\n"
                 f"用 `/favorite 本子:<ID或網址>` 就能把喜歡的本子加進來！",
             )
             return
 
         source_name = favorites_store.source_label(來源) if 來源 else "全部來源"
-        pages = _build_pages(items, target.display_name, source_name, target.id == interaction.user.id)
+        pages = _build_pages(items, source_name)
 
         if len(pages) == 1:
             await safe_respond(interaction, embed=pages[0])

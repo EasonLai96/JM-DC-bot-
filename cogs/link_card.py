@@ -408,9 +408,14 @@ def _esc(text: str) -> str:
     return discord.utils.escape_markdown(text or "", ignore_links=True)
 
 
-def tag_button() -> discord.ui.Button:
+def tag_button(index: int = 0) -> discord.ui.Button:
+    """灰色的 fxjm 標籤。同一則訊息的 custom_id 不能重複，所以第幾張卡就帶第幾號。
+
+    🛠️ 2026-12-26：舊版每張卡都用同一個 custom_id，一則訊息貼兩個以上連結時整則被
+    Discord 退回（50035 custom id cannot be duplicated），只能退回舊的預覽樣式。
+    """
     return discord.ui.Button(label=TAG, style=discord.ButtonStyle.secondary,
-                             disabled=True, custom_id=TAG_CUSTOM_ID)
+                             disabled=True, custom_id=f"{TAG_CUSTOM_ID}:{index}" if index else TAG_CUSTOM_ID)
 
 
 def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optional[str] = None,
@@ -424,7 +429,7 @@ def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optiona
         view.add_item(discord.ui.TextDisplay(f"-# ↪ {source_jump}"))
     max_chars, max_lines = ((MAX_TEXT_SINGLE, MAX_LINES_SINGLE) if len(cards) == 1
                             else (MAX_TEXT_MULTI, MAX_LINES_MULTI))
-    for card in cards:
+    for index, card in enumerate(cards):
         children = []
         header = f"**{_esc(_clip(card.author, 200))}**" if card.author else ""
         if card.subtitle:
@@ -457,7 +462,7 @@ def build_card_view(cards: List[Card], tag_emoji: str = "", source_jump: Optiona
         url = card.original if len(card.original) <= 512 else card.original.split("?", 1)[0][:512]
         children.append(discord.ui.ActionRow(
             discord.ui.Button(label=_clip(card.label, 80), url=url),
-            tag_button(),
+            tag_button(index),
         ))
         view.add_item(discord.ui.Container(*children, accent_colour=card.color))
     if note:

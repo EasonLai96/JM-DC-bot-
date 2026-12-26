@@ -171,7 +171,7 @@ def build_media_embed(bot=None) -> discord.Embed:
               "　　同一本子短時間內重複下載會直接命中快取、秒速送出，不會重複佔用下載通道。\n"
               "• `/favorite <ID或網址>` ：⭐ 收藏喜歡的本子（禁漫與 nhentai **共用同一個收藏庫**，\n"
               "　　以 `JM:` / `NH:` 前綴區分，兩邊 ID 撞號也不會搞混）。\n"
-              "• `/favorites [使用者]` ：📖 查看收藏清單，可依來源篩選、可分頁。",
+              "• `/favorites` ：📖 查看自己的收藏清單（只有你看得到），可依來源篩選、可分頁。",
         inline=False
     )
 
@@ -215,7 +215,7 @@ def build_currency_and_level_embed(current_lvl: int = None) -> discord.Embed:
     )
     embed.add_field(
         name="✨ 萌力值（MP）",
-        value="日常流通基礎貨幣。透過 `/hourly`（每小時提取儲存池）與 `/daily`（每日簽到）獲得，"
+        value="日常流通基礎貨幣。透過 `/hourly`（每小時提取儲存池）與 `/daily`（每日簽到，台灣時間 00:00 換日）獲得，"
               "用於 `/level_info` 升級、`/reclaim` 補簽、`/power_plant` 發電廠注入。",
         inline=False
     )
@@ -396,7 +396,7 @@ def build_casino_embed() -> discord.Embed:
     embed.add_field(
         name="🃏 萌力 21 點　`/blackjack [下注MP]`",
         value="一般獲勝贏 **2 倍**、開局天選 Blackjack 額外 +1.5 倍（共 2.5 倍）、平手退本金。\n"
-              "⏳ 按鈕互動 60 秒未操作自動逾時。",
+              "⏳ 60 秒沒有操作會自動停牌結算。",
         inline=False
     )
     embed.add_field(

@@ -425,8 +425,9 @@ class Casino(commands.Cog):
 
             # 內建互動按鈕 View
             class BlackjackView(discord.ui.View):
-                def __init__(self, cog_instance, user_id, p_hand, b_hand, current_deck, bet):
+                def __init__(self, cog_instance, user_id, p_hand, b_hand, current_deck, bet, inter):
                     super().__init__(timeout=60)
+                    self.last_inter = inter   # 最近一次互動，逾時要靠它更新訊息
                     self.cog = cog_instance
                     self.user_id = user_id
                     self.player_hand = p_hand
@@ -448,55 +449,74 @@ class Casino(commands.Cog):
                         return False
                     return True
 
-                async def end_game(self, inter, status, msg_text, color):
-                    async with self._settle_lock:
-                        if self._settled:
-                            return
-                        self._settled = True
-
-                        # 停用按鈕
-                        for item in self.children:
-                            item.disabled = True
-
-                        # 金流結算
-                        if status == "win":
-                            tax = self.cog._calc_tax(self.bet)
-                            net_win = self.bet * 2 - tax
-                            await profile_store.add_mp(self.user_id, net_win)
-                            await self.cog._handle_casino_tax(tax)
-                            msg_text += f"\n💰 淨獲得 **`{net_win - self.bet:,}` MP** *(已扣除稅金 `{tax:,}` 注入發電廠)*"
+                async def _payout(self, status, msg_text) -> str:
+                    """金流結算（按鈕與逾時共用），回傳補上金額說明的文字。"""
+                    if status == "win":
+                        tax = self.cog._calc_tax(self.bet)
+                        net_win = self.bet * 2 - tax
+                        await profile_store.add_mp(self.user_id, net_win)
+                        await self.cog._handle_casino_tax(tax)
+                        msg_text += f"\n💰 淨獲得 **`{net_win - self.bet:,}` MP** *(已扣除稅金 `{tax:,}` 注入發電廠)*"
+                        self.cog._clear_loss_streak(self.user_id)
+                    elif status == "push":
+                        await profile_store.add_mp(self.user_id, self.bet)
+                        self.cog._clear_loss_streak(self.user_id)
+                    elif self.flow == "平庸之福流":
+                        # 玩家輸了：累計連敗，達標時發放救濟金
+                        self.cog._bump_loss_streak(self.user_id, self.bet)
+                        if self.cog.loss_streaks[self.user_id] >= 3:
+                            # 🛠️ 以連敗期間的最小下注額為基準，避免小額預熱套利
+                            refund = self.cog._relief_refund(self.user_id, self.bet)
+                            await profile_store.add_mp(self.user_id, refund)
+                            msg_text += f"\n\n🌱 **【平庸之福】連輸慰問發動：** 返還補償 **`{refund:,}` MP** 救濟金！"
                             self.cog._clear_loss_streak(self.user_id)
-                        elif status == "blackjack":
-                            tax = self.cog._calc_tax(int(self.bet * 1.5))
-                            net_win = int(self.bet * 2.5) - tax
-                            await profile_store.add_mp(self.user_id, net_win)
-                            await self.cog._handle_casino_tax(tax)
-                            msg_text += f"\n👑 淨獲得 **`{net_win - self.bet:,}` MP** *(已扣除稅金 `{tax:,}` 注入發電廠)*"
-                            self.cog._clear_loss_streak(self.user_id)
-                        elif status == "push":
-                            await profile_store.add_mp(self.user_id, self.bet)
-                            self.cog._clear_loss_streak(self.user_id)
-                        else:
-                            # 玩家輸了
-                            if self.flow == "平庸之福流":
-                                self.cog._bump_loss_streak(self.user_id, self.bet)
-                                if self.cog.loss_streaks[self.user_id] >= 3:
-                                    # 🛠️ 以連敗期間的最小下注額為基準，避免小額預熱套利
-                                    refund = self.cog._relief_refund(self.user_id, self.bet)
-                                    await profile_store.add_mp(self.user_id, refund)
-                                    msg_text += f"\n\n🌱 **【平庸之福】連輸慰問發動：** 返還補償 **`{refund:,}` MP** 救濟金！"
-                                    self.cog._clear_loss_streak(self.user_id)
-                            else:
-                                self.cog._clear_loss_streak(self.user_id)
+                    else:
+                        self.cog._clear_loss_streak(self.user_id)
+                    return msg_text
 
+                def _stand_result(self):
+                    """停牌後的勝負（按「停牌」與逾時共用），回傳 (status, 說明, 顏色)。"""
+                    p_score = calc_score(self.player_hand)
+                    if p_score > 21:
+                        return "lose", "💀 **玩家爆牌 (Bust)！** 點數超過 21 點，莊家直接獲勝！", discord.Color.red()
+
+                    # 莊家 AI：小於 17 點必須強迫持續抽牌
+                    b_score = calc_score(self.bot_hand)
+                    while b_score < 17:
+                        self.bot_hand.append(self.deck.pop())
+                        b_score = calc_score(self.bot_hand)
+
+                    if b_score > 21:
+                        return "win", "🎉 **莊家爆牌 (Bust)！** 莊家點數破產，玩家無條件勝利！", discord.Color.green()
+                    if p_score > b_score:
+                        return "win", f"🎉 **玩家勝出！** 你的點數大於莊家點數！ (`{p_score}` vs `{b_score}`)", discord.Color.green()
+                    if p_score < b_score:
+                        return "lose", f"💀 **莊家勝出！** 你的點數小於莊家點數！ (`{p_score}` vs `{b_score}`)", discord.Color.red()
+                    return "push", f"🤝 **因果同頻 (平手)！** 點數完全一樣 (`{p_score}` 點)！本金退回。", discord.Color.blue()
+
+                async def _settle(self, inter, status, msg_text, color, send):
+                    """結算一次並用 send(embed=, view=) 更新訊息。呼叫端必須先拿到 _settle_lock。"""
+                    self._settled = True
+                    for item in self.children:
+                        item.disabled = True
+                    try:
+                        msg_text = await self._payout(status, msg_text)
                         emb = discord.Embed(title="🃏 萌力 21 點：對局結束 🪐", description=msg_text, color=color)
                         emb.set_author(name=inter.user.display_name, icon_url=inter.user.display_avatar.url)
                         emb.add_field(name="👤 你的手牌", value=f"{self.get_cards_str(self.player_hand)}\n(點數: **{calc_score(self.player_hand)}**)", inline=True)
                         emb.add_field(name="🤖 莊的手牌", value=f"{self.get_cards_str(self.bot_hand)}\n(點數: **{calc_score(self.bot_hand)}**)", inline=True)
                         emb.set_footer(text=f"✨ 目前特權流派屬性：【{self.flow}】")
-                        await inter.response.edit_message(embed=emb, view=self)
+                        await send(embed=emb, view=self)
+                    finally:
+                        # 🔒 訊息送不出去也一定要放開，否則玩家會一直被說「還有賭局正在結算中」
                         self.cog.active_players.discard(self.user_id)
                         self.stop()
+
+                async def end_game(self, inter, status, msg_text, color):
+                    async with self._settle_lock:
+                        if self._settled:
+                            return
+                        await self._settle(inter, status, msg_text, color, inter.response.edit_message)
 
                 @discord.ui.button(label="🃏 加牌 (Hit)", style=discord.ButtonStyle.green)
                 async def hit_button(self, inter: discord.Interaction, button: discord.ui.Button):
@@ -514,77 +534,30 @@ class Casino(commands.Cog):
                             emb.add_field(name="🤖 莊的手牌", value=f"{self.get_cards_str(self.bot_hand, hide_first=True)}\n(首牌隱藏)", inline=True)
                             emb.set_footer(text=f"✨ 目前特權流派屬性：【{self.flow}】")
                             await inter.response.edit_message(embed=emb, view=self)
+                            self.last_inter = inter
 
                     if is_bust:
                         await self.end_game(inter, "lose", "💀 **玩家爆牌 (Bust)！** 點數超過 21 點，莊家直接獲勝！", discord.Color.red())
 
                 @discord.ui.button(label="🛑 停牌 (Stand)", style=discord.ButtonStyle.red)
                 async def stand_button(self, inter: discord.Interaction, button: discord.ui.Button):
-                    p_score = calc_score(self.player_hand)
-                    b_score = calc_score(self.bot_hand)
-
-                    # 莊家 AI：小於 17 點必須強迫持續抽牌
-                    while b_score < 17:
-                        self.bot_hand.append(self.deck.pop())
-                        b_score = calc_score(self.bot_hand)
-
-                    if b_score > 21:
-                        await self.end_game(inter, "win", "🎉 **莊家爆牌 (Bust)！** 莊家點數破產，玩家無條件勝利！", discord.Color.green())
-                    elif p_score > b_score:
-                        await self.end_game(inter, "win", f"🎉 **玩家勝出！** 你的點數大於莊家點數！ (`{p_score}` vs `{b_score}`)", discord.Color.green())
-                    elif p_score < b_score:
-                        await self.end_game(inter, "lose", f"💀 **莊家勝出！** 你的點數小於莊家點數！ (`{p_score}` vs `{b_score}`)", discord.Color.red())
-                    else:
-                        await self.end_game(inter, "push", f"🤝 **因果同頻 (平手)！** 點數完全一樣 (`{p_score}` 點)！本金退回。", discord.Color.blue())
+                    await self.end_game(inter, *self._stand_result())
 
                 async def on_timeout(self):
                     async with self._settle_lock:
                         if self._settled:
                             return
-                        self._settled = True
-
                         # ⏳ 超時自動視為「停牌」進行結算，避免本金憑空消失且不結算
-                        p_score = calc_score(self.player_hand)
-                        b_score = calc_score(self.bot_hand)
-                        while b_score < 17:
-                            self.bot_hand.append(self.deck.pop())
-                            b_score = calc_score(self.bot_hand)
-
-                        for item in self.children:
-                            item.disabled = True
-
-                        if b_score > 21 or p_score > b_score:
-                            status = "win"
-                        elif p_score < b_score:
-                            status = "lose"
-                        else:
-                            status = "push"
-
-                        # 金流結算（與按鈕結算共用同一套邏輯）
-                        if status == "win":
-                            tax = self.cog._calc_tax(self.bet)
-                            net_win = self.bet * 2 - tax
-                            await profile_store.add_mp(self.user_id, net_win)
-                            await self.cog._handle_casino_tax(tax)
-                        elif status == "push":
-                            await profile_store.add_mp(self.user_id, self.bet)
-                        else:
-                            # 🛠️ 修復（逾時洗掉連敗計數）：原本無論輸贏都無條件把
-                            # loss_streaks 歸零，導致「逾時輸局」不但拿不到平庸之福的
-                            # 連輸救濟，還會把先前累積的連敗次數洗掉 —— 玩家只要刻意
-                            # 放著逾時，就能規避連敗紀錄。這裡改成與按鈕結算一致：
-                            # 輸局時照樣累計連敗並在達標時發放救濟金。
-                            if self.flow == "平庸之福流":
-                                self.cog._bump_loss_streak(self.user_id, self.bet)
-                                if self.cog.loss_streaks[self.user_id] >= 3:
-                                    refund = self.cog._relief_refund(self.user_id, self.bet)
-                                    await profile_store.add_mp(self.user_id, refund)
-                                    self.cog._clear_loss_streak(self.user_id)
-                            else:
-                                self.cog._clear_loss_streak(self.user_id)
-
-                        self.cog.active_players.discard(self.user_id)
-                        # 注意：逾時後 interaction 已失效，無法再 edit_message，僅能靜默完成結算
+                        status, msg_text, color = self._stand_result()
+                        # 🛠️ 2026-12-26：舊版逾時只結算、不更新訊息，玩家看不到輸贏，按鈕也還亮著。
+                        # 互動 token 有 15 分鐘效期，用最後一次互動就能改到同一則訊息。
+                        try:
+                            await self._settle(
+                                self.last_inter, status, f"⏳ 60 秒沒有操作，自動停牌。\n{msg_text}", color,
+                                self.last_inter.edit_original_response
+                            )
+                        except Exception as e:
+                            log.warning(f"⚠️ [21點] 逾時結算後無法更新訊息（可能已被刪除）：{e!r}")
 
             # 初始局直接檢查有無天生天選天神 Blackjack (21點)
             p_init = calc_score(player_hand)
@@ -605,7 +578,7 @@ class Casino(commands.Cog):
                 return
 
             # 正常開盤互動
-            view = BlackjackView(self, uid, player_hand, bot_hand, deck, 下注mp)
+            view = BlackjackView(self, uid, player_hand, bot_hand, deck, 下注mp, interaction)
             init_embed = discord.Embed(title="🃏 萌力 21 點：正式開盤 🪐", description=f"成功下注：`{下注mp:,}` MP\n請點擊下方按鈕執行你的時空決策：", color=discord.Color.gold())
             init_embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
             init_embed.add_field(name="👤 你的手牌", value=f"{view.get_cards_str(player_hand)}\n(當前點數: **{p_init}**)", inline=True)
