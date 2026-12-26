@@ -189,12 +189,17 @@ if __name__ == '__main__':
     if not TOKEN:
         log.error("❌ 錯誤：找不到 DISCORD_TOKEN，請檢查設定檔。")
     else:
+        # 🆕 2026-12-26：記下這次怎麼停的，下次開機寫進 bot.log（12/19 無聲關機查不到原因）
+        import exit_log
+        exit_log.start()
         try:
             bot.run(TOKEN)
+            exit_log.mark("正常結束（面板按了停止／重啟，或程式自己關閉）")
         except Exception:
             # 🛠️ 修復：如果連 bot.run() 這層都炸掉（例如登入失敗、Token 被撤銷、
             # 網路層級的例外），這是最後一道防線，確保就算程序即將整個死掉，
             # 至少完整的錯誤內容有被寫進我們自己的 log，而不是只留在 stderr
             # （很多主機面板的 stderr 不會保留在你查得到的 log 檔案裡）。
             log.error(f"☠️☠️☠️ [致命錯誤] bot.run() 意外終止：\n{traceback.format_exc()}")
+            exit_log.mark("程式錯誤崩潰（詳見上面的 ☠️☠️☠️ [致命錯誤]）")
             raise

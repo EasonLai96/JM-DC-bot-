@@ -52,6 +52,7 @@ from discord import app_commands
 
 from config import current_dir, DEV_GUILD_IDS
 from logger_config import log
+import exit_log
 
 BOOT_TIME = time.monotonic()
 print(f"[autorestart.py] 模組已載入 (PID={os.getpid()})", flush=True)
@@ -485,6 +486,7 @@ class AutoRestartCog(commands.Cog):
         if notify_channel_id:
             self._notify_channel_id = notify_channel_id
         _save_restart_flag(notify_channel_id, reason)
+        exit_log.mark(f"自動重啟：{reason}", announce=False)
 
         # 先上保險：就算下面任何一步被取消、卡住、丟例外，時間到程序一定會結束
         _start_watchdog(WATCHDOG_SECONDS)
