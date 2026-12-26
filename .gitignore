@@ -16,6 +16,9 @@ global_feedback_channel.json
 feedback_settings.json
 cogs/fixlink_settings.json
 restart_flag.json
+# 🆕 2026-12-26：exit_log.py 的執行狀態（最後存活時間、停止原因）
+run_state.json
+run_state.json.tmp
 # 🆕 2026-12-15：次元股市帳本、歡迎過的伺服器（fun_store.py / stock.py / welcome.py），
 #    內含玩家 Discord ID 與持股 —— 跟 profile_data/ 同等級，絕不能進公開 repo
 fun_data/
